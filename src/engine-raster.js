@@ -732,10 +732,20 @@
     return 'marker ' + marker.toString(16);
   }
 
+  /* Segments that are part of the picture: frames, tables, restart interval,
+     and the JPEG-LS pair. Any other marker is a place to put data that no
+     decoder needs, so it is removed and reported like an APP segment. */
+  function jpegIsPicture(marker) {
+    return (marker >= 0xc0 && marker <= 0xcf) || (marker >= 0xda && marker <= 0xdf) || marker === 0xf7 || marker === 0xf8;
+  }
+  /* The Adobe color marker is 12 bytes. Anything after them is not color data. */
+  var ADOBE_APP14 = 12;
+
   function dropJpegMarker(marker, payload) {
     if (marker === 0xee && ascii(payload, 0, 5) === 'Adobe') return null;
     if (marker === 0xfe) return 'Removed JPEG comment';
     if (marker >= 0xe0 && marker <= 0xef) return 'Removed ' + jpegMarkerName(marker, payload);
+    if (!jpegIsPicture(marker)) return 'Removed unrecognized JPEG ' + jpegMarkerName(marker, payload);
     return null;
   }
 
@@ -764,11 +774,14 @@
         /* Plain JFIF header: density only. Not listed. */
       } else if (marker === 0xee && ascii(payload, 0, 5) === 'Adobe') {
         /* Color transform marker. Kept by the stripper on purpose. */
+        if (payload.length > ADOBE_APP14) items.push(item('Adobe APP14', (payload.length - ADOBE_APP14) + ' extra bytes after the color marker', 'JPEG', 'JPEG APP14'));
       } else if (marker >= 0xe0 && marker <= 0xef) {
         /* Everything else the stripper removes is listed too, so the report
            and the re-scan cover the same set: JFXX thumbnails, extended XMP,
            FlashPix, JUMBF / C2PA, maker segments. */
         items.push(item(jpegMarkerName(marker, payload), 'Application segment (' + payload.length + ' bytes)', 'JPEG', 'JPEG APP' + (marker - 0xe0)));
+      } else if (!jpegIsPicture(marker)) {
+        items.push(item('Unrecognized JPEG ' + jpegMarkerName(marker, payload), 'Segment (' + payload.length + ' bytes)', 'JPEG', 'JPEG segment'));
       }
       return true;
     });
@@ -915,7 +928,10 @@
       }
       var why = dropJpegMarker(marker, payload);
       if (why) notes.push(why);
-      else parts.push(bytes.subarray(markerStart, segEnd));
+      else if (marker === 0xee && payload.length > ADOBE_APP14) {
+        parts.push(Uint8Array.of(0xff, 0xee, 0, ADOBE_APP14 + 2), payload.subarray(0, ADOBE_APP14));
+        notes.push('Removed ' + (payload.length - ADOBE_APP14) + ' extra bytes from the Adobe color marker');
+      } else parts.push(bytes.subarray(markerStart, segEnd));
       if (marker === 0xe1 && !orientation && ascii(payload, 0, 6) === 'Exif\x00\x00') orientation = exifOrientation(payload);
       i = segEnd;
     }
@@ -1047,6 +1063,26 @@
   /* The chunks the WebP container defines for picture data. Everything else goes. */
   var WEBP_KEEP = { 'VP8 ': 1, 'VP8L': 1, 'VP8X': 1, 'ALPH': 1, 'ANIM': 1, 'ANMF': 1 };
 
+  /* An animation frame is a 16-byte header and then its own chunks. Only the
+     picture chunks belong there. */
+  var WEBP_FRAME_KEEP = { 'VP8 ': 1, 'VP8L': 1, 'ALPH': 1 };
+  function webpFrame(data) {
+    var parts = [data.subarray(0, 16)];
+    var extra = [];
+    var i = 16;
+    while (i + 8 <= data.length) {
+      var type = ascii(data, i, 4);
+      var end = i + 8 + u32le(data, i + 4);
+      if (end > data.length) throw new Error('Truncated WebP animation frame.');
+      var padded = Math.min(data.length, end + ((end - i) & 1));
+      if (WEBP_FRAME_KEEP[type]) parts.push(data.subarray(i, padded));
+      else extra.push(type);
+      i = padded;
+    }
+    if (i < data.length) extra.push('(trailing bytes)');
+    return { bytes: concat(parts), extra: extra };
+  }
+
   function webpChunkName(type) {
     return type.replace(/[^\x20-\x7e]/g, '?');
   }
@@ -1088,6 +1124,10 @@
         else items.push(item('XMP', 'XMP chunk (' + data.length + ' bytes)', 'WebP', 'WebP XMP'));
       } else if (type === 'ICCP') {
         items.push(item('ICC profile', 'Color profile chunk', 'WebP', 'WebP ICCP'));
+      } else if (type === 'ANMF') {
+        webpFrame(data).extra.forEach(function (t) {
+          items.push(item(webpChunkName(t), 'Unrecognized chunk inside an animation frame', 'WebP', 'WebP frame'));
+        });
       } else if (!WEBP_KEEP[type]) {
         items.push(item(webpChunkName(type), 'Unrecognized chunk (' + data.length + ' bytes)', 'WebP', 'WebP chunk'));
       }
@@ -1109,6 +1149,11 @@
       if (type === 'ICCP') { notes.push('Removed WebP ICC profile. Colors may shift.'); return; }
       if (!WEBP_KEEP[type]) { notes.push('Removed unrecognized WebP chunk ' + webpChunkName(type)); return; }
       var copy = data.slice();
+      if (type === 'ANMF') {
+        var frame = webpFrame(data);
+        copy = frame.bytes;
+        frame.extra.forEach(function (t) { notes.push('Removed ' + webpChunkName(t) + ' from a WebP animation frame'); });
+      }
       if (type === 'VP8X' && copy.length) {
         copy[0] = copy[0] & ~0x2c;
       }
@@ -1139,17 +1184,30 @@
 
   /* ------------------------------------------------------------------ GIF */
 
+  /* Loop extensions hold one or two short numeric blocks, and a graphic
+     control block is 4 bytes. More than that is data riding along. */
+  function gifLoopBlocks(blocks) {
+    return blocks.filter(function (b) { return (b.length === 3 && b[0] === 1) || (b.length === 5 && b[0] === 2); });
+  }
+  function gifIsLoop(app) { return app === 'NETSCAPE2.0' || app.indexOf('ANIMEXTS') === 0; }
+
   function scanGif(bytes) {
     var items = [];
-    var end = walkGif(bytes, function (kind, data, app) {
+    var end = walkGif(bytes, function (kind, data, app, ext, blocks) {
       if (kind === 'comment') items.push(item('Comment', asciiFrom(data) || '(empty comment)', 'GIF', 'GIF comment'));
       else if (kind === 'app' && ascii(app, 0, 11) === 'XMP DataXMP') {
         var xmp = parseXmp(data, 'GIF XMP');
         if (xmp.length) items.push.apply(items, xmp);
         else items.push(item('XMP', 'XMP extension (' + data.length + ' bytes)', 'GIF', 'GIF XMP'));
       }
-      else if (kind === 'app' && ascii(app, 0, 11) !== 'NETSCAPE2.0' && ascii(app, 0, 8) !== 'ANIMEXTS') {
+      else if (kind === 'app' && !gifIsLoop(ascii(app, 0, 11))) {
         items.push(item('Application', asciiFrom(app.subarray(0, 11)) || 'Application extension', 'GIF', 'GIF application'));
+      }
+      else if (kind === 'app' && gifLoopBlocks(blocks.slice(1)).length !== blocks.length - 1) {
+        items.push(item('Application', 'Extra data in the loop extension', 'GIF', 'GIF application'));
+      }
+      else if (kind === 'other' && (ext !== 0xf9 || data.length > 4)) {
+        items.push(item('Unrecognized extension', asciiFrom(data) || '(empty extension)', 'GIF', 'GIF extension ' + ext.toString(16)));
       }
       /* A plain text extension is a 12-byte grid header and then the text. */
       else if (kind === 'text') items.push(item('Plain text', asciiFrom(data.subarray(Math.min(12, data.length))) || '(plain text block)', 'GIF', 'GIF plain text'));
@@ -1182,7 +1240,6 @@
       }
       if (b === 0x21) {
         var ext = bytes[i + 1];
-        var start = i;
         i += 2;
         var app = null;
         if (ext === 0xff && bytes[i] === 11) {
@@ -1196,10 +1253,10 @@
           i += sz;
         }
         var joined = concat(payload.length ? payload : [new Uint8Array(0)]);
-        if (ext === 0xfe) fn('comment', joined, null, start, i);
-        else if (ext === 0xff) fn('app', joined, app || new Uint8Array(0), start, i);
-        else if (ext === 0x01) fn('text', joined, null, start, i);
-        else fn('other', joined, null, start, i);
+        if (ext === 0xfe) fn('comment', joined, null, ext, payload);
+        else if (ext === 0xff) fn('app', joined, app || new Uint8Array(0), ext, payload);
+        else if (ext === 0x01) fn('text', joined, null, ext, payload);
+        else fn('other', joined, null, ext, payload);
         continue;
       }
       throw new Error('Unexpected GIF block.');
@@ -1239,19 +1296,36 @@
         i += 2;
         var app = null;
         if (ext === 0xff && i < bytes.length && bytes[i] === 11) app = ascii(bytes, i + 1, 11);
+        var blocks = [];
         while (i < bytes.length) {
           var sz = bytes[i++];
           if (!sz) break;
+          blocks.push(bytes.subarray(i, i + sz));
           i += sz;
         }
         var drop = false;
         if (ext === 0xfe) { drop = true; notes.push('Removed GIF comment'); }
-        else if (ext === 0xff && app === 'NETSCAPE2.0') drop = false;
-        else if (ext === 0xff && app && app.indexOf('ANIMEXTS') === 0) drop = false;
+        else if (ext === 0xff && app && gifIsLoop(app)) {
+          var loop = gifLoopBlocks(blocks.slice(1));
+          if (loop.length !== blocks.length - 1) {
+            drop = true;
+            notes.push('Removed extra data from the GIF loop extension');
+            parts.push(bytes.subarray(startE, startE + 14));
+            for (var lb = 0; lb < loop.length; lb++) parts.push(Uint8Array.of(loop[lb].length), loop[lb]);
+            parts.push(new Uint8Array(1));
+          }
+        }
         else if (ext === 0xff) { drop = true; notes.push('Removed GIF application extension' + (app ? ' (' + app.trim() + ')' : '')); }
         /* Plain text extensions carry a string that almost no viewer draws. */
         else if (ext === 0x01) { drop = true; notes.push('Removed GIF plain text extension'); }
-        else drop = false;
+        else if (ext === 0xf9) {
+          if (blocks.length !== 1 || blocks[0].length !== 4) {
+            drop = true;
+            notes.push('Removed extra data from a GIF graphic control block');
+            if (blocks.length && blocks[0].length >= 4) parts.push(Uint8Array.of(0x21, 0xf9, 4), blocks[0].subarray(0, 4), new Uint8Array(1));
+          }
+        }
+        else { drop = true; notes.push('Removed unrecognized GIF extension ' + ext.toString(16)); }
         if (!drop) parts.push(bytes.subarray(startE, i));
         continue;
       }

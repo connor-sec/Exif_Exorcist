@@ -616,6 +616,8 @@
     var items = scanId3(bytes);
     if (indexOfBytes(bytes, fromLatin1('APETAGEX')) >= 0) items.push(item('APE tag', 'APE tag present', 'APE', 'APE tag'));
     if (indexOfBytes(bytes, fromLatin1('LYRICSBEGIN')) >= 0) items.push(item('Lyrics3 tag', 'Lyrics3 tag present', 'Lyrics3', 'Lyrics3 tag'));
+    if (id3v2Size(bytes, 0, bytes.length) && !items.some(function (i) { return i.source === 'ID3v2'; })) items.push(item('ID3v2 tag', 'ID3v2 tag present', 'ID3', 'ID3v2'));
+    if (id3v2FooterSize(bytes, 0, bytes.length)) items.push(item('ID3v2 tag', 'ID3v2 tag at the end of the file', 'ID3', 'ID3v2 footer'));
     if (bytes.length >= 227 + 128 && ascii(bytes, bytes.length - 128 - 227, 4) === 'TAG+') items.push(item('Extended ID3v1 tag', 'Extended ID3v1 tag present', 'ID3', 'ID3v1'));
     return items;
   }
@@ -625,6 +627,13 @@
     if (bytes[at + 3] === 0xff || bytes[at + 4] === 0xff) return 0;
     if ((bytes[at + 6] | bytes[at + 7] | bytes[at + 8] | bytes[at + 9]) & 0x80) return 0;
     return 10 + syncsafe(bytes, at + 6) + ((bytes[at + 5] & 0x10) ? 10 : 0);
+  }
+
+  /* ID3v2.4 may also sit at the end of the file. It is found by its footer. */
+  function id3v2FooterSize(bytes, start, end) {
+    if (end - start < 20 || ascii(bytes, end - 10, 3) !== '3DI') return 0;
+    var size = syncsafe(bytes, end - 4) + 20;
+    return size <= end - start && ascii(bytes, end - size, 3) === 'ID3' ? size : 0;
   }
 
   function stripMp3(bytes) {
@@ -639,30 +648,40 @@
       start += tagLen;
       notes.push('Removed ID3v2 tag (' + tagLen + ' bytes).');
     }
-    if (end - start >= 128 && ascii(bytes, end - 128, 3) === 'TAG') {
-      end -= 128;
-      notes.push('Removed ID3v1 tag.');
-      if (end - start >= 227 && ascii(bytes, end - 227, 4) === 'TAG+') {
-        end -= 227;
-        notes.push('Removed extended ID3v1 tag.');
+    /* The tags at the end can come in any order, so look again after each one. */
+    for (var pass = 0; pass < 16; pass++) {
+      var endWas = end;
+      if (end - start >= 128 && ascii(bytes, end - 128, 3) === 'TAG') {
+        end -= 128;
+        notes.push('Removed ID3v1 tag.');
+        if (end - start >= 227 && ascii(bytes, end - 227, 4) === 'TAG+') {
+          end -= 227;
+          notes.push('Removed extended ID3v1 tag.');
+        }
       }
-    }
-    if (end - start >= 15 && ascii(bytes, end - 9, 9) === 'LYRICS200') {
-      var lyr = parseInt(ascii(bytes, end - 15, 6), 10);
-      if (lyr > 0 && lyr + 15 < end - start && ascii(bytes, end - 15 - lyr, 11) === 'LYRICSBEGIN') {
-        end -= lyr + 15;
-        notes.push('Removed Lyrics3 tag.');
+      if (end - start >= 15 && ascii(bytes, end - 9, 9) === 'LYRICS200') {
+        var lyr = parseInt(ascii(bytes, end - 15, 6), 10);
+        if (lyr > 0 && lyr + 15 < end - start && ascii(bytes, end - 15 - lyr, 11) === 'LYRICSBEGIN') {
+          end -= lyr + 15;
+          notes.push('Removed Lyrics3 tag.');
+        }
       }
-    }
-    if (end - start >= 32 && ascii(bytes, end - 32, 8) === 'APETAGEX') {
-      var tagSize = u32le(bytes, end - 32 + 12);
-      var flags = u32le(bytes, end - 32 + 20);
-      var hasHeader = flags & 0x80000000;
-      var remove = tagSize + (hasHeader ? 32 : 0);
-      if (remove > 0 && remove < end - start) {
-        end -= remove;
-        notes.push('Removed APEv2 tag.');
+      if (end - start >= 32 && ascii(bytes, end - 32, 8) === 'APETAGEX') {
+        var tagSize = u32le(bytes, end - 32 + 12);
+        var flags = u32le(bytes, end - 32 + 20);
+        var hasHeader = flags & 0x80000000;
+        var remove = tagSize + (hasHeader ? 32 : 0);
+        if (remove > 0 && remove < end - start) {
+          end -= remove;
+          notes.push('Removed APEv2 tag.');
+        }
       }
+      var footLen = id3v2FooterSize(bytes, start, end);
+      if (footLen && footLen < end - start) {
+        end -= footLen;
+        notes.push('Removed ID3v2 tag from the end of the file (' + footLen + ' bytes).');
+      }
+      if (end === endWas) break;
     }
     if (!notes.length) notes.push('No ID3 or APE tag was present.');
     var out = bytes.slice(start, end);
@@ -825,6 +844,7 @@
     { file: /^word\/settings\.xml$/i, re: /<w:mailMerge\b[^>]*>[\s\S]*?<\/w:mailMerge>/g, to: '' },
     { file: /\.rels$/i, re: /<Relationship\b[^>]*\/(?:attachedTemplate|mailMergeSource|mailMergeHeaderSource|thumbnail)"[^>]*?(?:\/>|>\s*<\/Relationship>)/g, to: '' },
     { file: /(?:commentAuthors|(?:^|\/)authors)\.xml$/i, re: /\b(name)=(?:"[^"]*"|'[^']*')/g, to: '$1=""' },
+    { file: /revisions\/userNames\.xml$/i, re: /\b(name)=(?:"[^"]*"|'[^']*')/g, to: '$1=""' },
     { file: /persons\/[^\/]*\.xml$/i, re: /\b(displayName)=(?:"[^"]*"|'[^']*')/g, to: '$1=""' },
     { file: /comments?\d*\.xml$/i, re: /(<(?:[A-Za-z0-9]+:)?author(?:\s[^<>]*)?>)[^<]*(<\/(?:[A-Za-z0-9]+:)?author>)/g, to: '$1$2' },
     { re: /<mc:AlternateContent\b[^>]*>\s*<mc:Choice\b[^>]*>\s*<x15ac:absPath\b[^>]*\/>\s*<\/mc:Choice>\s*<\/mc:AlternateContent>/g, to: '' },
@@ -932,7 +952,7 @@
       if (value && items.length < 40) items.push(item(tag, value, label, name));
     }
     if (odf) {
-      if (/^(?:content|styles)\.xml$/i.test(name)) {
+      if (/(?:^|\/)(?:content|styles)\.xml$/i.test(name)) {
         var oc = /<(?:dc:(creator)|meta:(creator-initials))>([^<]+)</g;
         while ((m = oc.exec(text))) add(m[1] || m[2], m[3]);
         var od = /<dc:date>([^<]+)</g;
@@ -945,7 +965,7 @@
         if (/<text:tracked-changes\b[^>]*>\s*<text:changed-region\b/.test(text)) add('Tracked changes', 'Tracked changes are still in the document, including any deleted text. Accept or reject them in the editor.');
         addLocalPaths(text, add);
       }
-      if (/^settings\.xml$/i.test(name)) {
+      if (/(?:^|\/)settings\.xml$/i.test(name)) {
         var os = new RegExp('<config:config-item\\b[^>]*config:name="(' + ODF_SETTINGS_NAMES + ')"[^>]*>([^<]+)<', 'g');
         while ((m = os.exec(text))) add(m[1], m[2]);
         addLocalPaths(text, add);
@@ -968,7 +988,7 @@
       while ((m = cn.exec(text))) add('Data connection', m[2] != null ? m[2] : m[3]);
     }
     addLocalPaths(text, add);
-    if (/(?:commentAuthors|(?:^|\/)authors)\.xml$/i.test(name)) {
+    if (/(?:commentAuthors|(?:^|\/)authors|revisions\/userNames)\.xml$/i.test(name)) {
       var nm = /\bname=(?:"([^"]+)"|'([^']+)')/g;
       while ((m = nm.exec(text))) add('author', m[1] != null ? m[1] : m[2]);
     }
@@ -1015,9 +1035,9 @@
       text = text.replace(/<Override\b[^>]*PartName="\/docProps\/(?:core|app|custom)\.xml"[^>]*?(?:\/>|>\s*<\/Override>)/gi, '');
     }
     if (/\.rels$/i.test(name)) {
-      text = text.replace(/<Relationship\b[^>]*(?:docProps\/(?:core|app|custom)\.xml|core-properties|extended-properties|custom-properties)[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '');
+      text = text.replace(/<Relationship\b[^>]*(?:docProps\/(?:core|app|custom)\.xml|core-properties|extended-properties|custom-properties|digital-signature\/origin)[^>]*?(?:\/>|>\s*<\/Relationship>)/gi, '');
     }
-    if (/\.(xml|rels)$/i.test(name)) {
+    if (/\.(xml|rels|vml)$/i.test(name)) {
       var next = text;
       for (var r = 0; r < OFFICE_SCRUB.length; r++) {
         if (OFFICE_SCRUB[r].file && !OFFICE_SCRUB[r].file.test(name)) continue;
@@ -1029,6 +1049,92 @@
     if (text === orig) return { changed: false, data: data, notes: notes };
     notes.unshift('Updated ' + name);
     return { changed: true, data: new TextEncoder().encode(text), notes: notes };
+  }
+
+  /* The main part's content type names the exact kind of document. The kind
+     decides the output extension: Office refuses a .docx that is really a
+     macro-enabled .docm. */
+  var WORD = 'application/vnd.openxmlformats-officedocument.wordprocessingml.';
+  var EXCEL = 'application/vnd.openxmlformats-officedocument.spreadsheetml.';
+  var POWERPOINT = 'application/vnd.openxmlformats-officedocument.presentationml.';
+  var OOXML_KINDS = [
+    ['docx', WORD + 'document.main+xml', WORD + 'document'],
+    ['dotx', WORD + 'template.main+xml', WORD + 'template'],
+    ['docm', 'application/vnd.ms-word.document.macroenabled.main+xml', 'application/vnd.ms-word.document.macroEnabled.12'],
+    ['dotm', 'application/vnd.ms-word.template.macroenabledtemplate.main+xml', 'application/vnd.ms-word.template.macroEnabled.12'],
+    ['xlsx', EXCEL + 'sheet.main+xml', EXCEL + 'sheet'],
+    ['xltx', EXCEL + 'template.main+xml', EXCEL + 'template'],
+    ['xlsm', 'application/vnd.ms-excel.sheet.macroenabled.main+xml', 'application/vnd.ms-excel.sheet.macroEnabled.12'],
+    ['xltm', 'application/vnd.ms-excel.template.macroenabled.main+xml', 'application/vnd.ms-excel.template.macroEnabled.12'],
+    ['pptx', POWERPOINT + 'presentation.main+xml', POWERPOINT + 'presentation'],
+    ['potx', POWERPOINT + 'template.main+xml', POWERPOINT + 'template'],
+    ['ppsx', POWERPOINT + 'slideshow.main+xml', POWERPOINT + 'slideshow'],
+    ['pptm', 'application/vnd.ms-powerpoint.presentation.macroenabled.main+xml', 'application/vnd.ms-powerpoint.presentation.macroEnabled.12'],
+    ['potm', 'application/vnd.ms-powerpoint.template.macroenabled.main+xml', 'application/vnd.ms-powerpoint.template.macroEnabled.12'],
+    ['ppsm', 'application/vnd.ms-powerpoint.slideshow.macroenabled.main+xml', 'application/vnd.ms-powerpoint.slideshow.macroEnabled.12']
+  ];
+  function isOoxml(format) {
+    for (var i = 0; i < OOXML_KINDS.length; i++) if (OOXML_KINDS[i][0] === format) return true;
+    return false;
+  }
+  function isOdf(format) { return format === 'odt' || format === 'ods' || format === 'odp'; }
+
+  /* Document property parts. Office writes them to docProps/. Files made by
+     .NET tools keep the same data in package/services/metadata/, so the
+     package relationships are followed too. */
+  function propertyParts(entries) {
+    var found = {};
+    for (var i = 0; i < entries.length; i++) {
+      var name = entries[i].name;
+      if (/^docprops\/(?:core|app|custom)\.xml$/i.test(name) || /\.psmdcp$/i.test(name)) found[name] = 1;
+      if (!/^_rels\/\.rels$/i.test(name)) continue;
+      var text = new TextDecoder('utf-8', { fatal: false }).decode(entries[i].data);
+      var re = /<Relationship\b[^>]*>/g;
+      var m;
+      while ((m = re.exec(text))) {
+        if (!/\bType=["'][^"']*\/(?:core|extended|custom)-properties["']/.test(m[0])) continue;
+        var target = /\bTarget=["']([^"']+)["']/.exec(m[0]);
+        if (target) found[resolvePart('', target[1])] = 1;
+      }
+    }
+    return found;
+  }
+
+  /* A digital signature covers the original bytes, so it is broken by any
+     rewrite. What is left of it is the signer's certificate. */
+  function isSignaturePart(name, odf) {
+    return odf ? /^META-INF\/[^\/]*signatures[^\/]*\.xml$/i.test(name) : /^_xmlsignatures\//i.test(name);
+  }
+
+  var OLE_MAGIC = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
+  /* What an unsupported part inside a package is:
+     'macros' and 'object' are OLE containers, which hold their own author and
+     path fields, 'unknown' is a part this tool cannot look into, and '' is one
+     with nothing to check (fonts, bitmaps, and parts handled elsewhere). */
+  function opaquePart(name, data) {
+    if (!data.length || /\.(?:xml|rels|vml|rdf|svg|bmp|odttf|fntdata|ttf|otf)$/i.test(name)) return '';
+    if (/(?:^|\/)(?:mimetype|layout-cache)$/i.test(name) || /(?:^|\/)printersettings\//i.test(name)) return '';
+    if (/(?:^|\/)vbaProject\.bin$/i.test(name)) return 'macros';
+    if (startsWith(data, OLE_MAGIC)) return 'object';
+    return 'unknown';
+  }
+
+  /* SVG pictures inside a package. The drawing stays. Editor data goes:
+     metadata, editor attributes such as the file name and export path, and
+     comments. A comment with a brace may be wrapping a style sheet. */
+  function scrubSvg(text) {
+    return text
+      .replace(/<((?:[A-Za-z0-9]+:)?metadata)\b(?:[^>]*\/>|[^>]*>[\s\S]*?<\/\1\s*>)/g, '')
+      .replace(/<(sodipodi:namedview)\b(?:[^>]*\/>|[^>]*>[\s\S]*?<\/\1\s*>)/g, '')
+      .replace(/\s(?:sodipodi|inkscape):[A-Za-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*')/g, '')
+      .replace(/<!--[\s\S]*?-->/g, function (c) { return c.indexOf('{') >= 0 ? c : ''; });
+  }
+  function svgItems(text, label, name) {
+    var items = parseXmp(text, name).filter(function (i) { return !/^(?:href|space|lang)$/.test(i.tag); });
+    if (scrubSvg(text) !== text && !items.length) items.push(item('SVG editor data', 'Metadata, editor attributes, or comments', label, name));
+    else if (scrubSvg(text) === text) items = [];
+    addLocalPaths(scrubSvg(text), function (tag, value) { items.push(item(tag, value, label, name)); });
+    return items;
   }
 
   function classifyZip(entries) {
@@ -1044,6 +1150,11 @@
       if (mime.indexOf('opendocument.presentation') >= 0) return fmt('odp', 'ODP', 'full', 'application/vnd.oasis.opendocument.presentation');
     }
     if (ct) {
+      var types = ct.toLowerCase();
+      for (var k = 0; k < OOXML_KINDS.length; k++) {
+        if (types.indexOf(OOXML_KINDS[k][1]) >= 0) return fmt(OOXML_KINDS[k][0], OOXML_KINDS[k][0].toUpperCase(), 'full', OOXML_KINDS[k][2]);
+      }
+      if (types.indexOf('ms-excel.sheet.binary') >= 0) return fmt('xlsb', 'XLSB', 'unsupported', 'application/vnd.ms-excel.sheet.binary.macroEnabled.12');
       if (ct.indexOf('wordprocessingml') >= 0) return fmt('docx', 'DOCX', 'full', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
       if (ct.indexOf('spreadsheetml') >= 0) return fmt('xlsx', 'XLSX', 'full', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
       if (ct.indexOf('presentationml') >= 0) return fmt('pptx', 'PPTX', 'full', 'application/vnd.openxmlformats-officedocument.presentationml.presentation');
@@ -1055,14 +1166,15 @@
     depth = depth || 0;
     var entries = await readZip(bytes);
     var kind = classifyZip(entries);
-    var odf = kind.format === 'odt' || kind.format === 'ods' || kind.format === 'odp';
+    var odf = isOdf(kind.format);
+    var props = odf ? {} : propertyParts(entries);
     var items = [];
     for (var i = 0; i < entries.length; i++) {
       var e = entries[i];
       var lower = e.name.toLowerCase();
-      if (/docprops\/.*\.xml$/.test(lower) || lower === 'meta.xml') {
+      if (props[e.name] || /docprops\/.*\.xml$/.test(lower) || (odf ? /(?:^|\/)meta\.xml$/.test(lower) : lower === 'meta.xml')) {
         var text = new TextDecoder('utf-8', { fatal: false }).decode(e.data);
-        var re = /<([A-Za-z0-9]+):([A-Za-z0-9]+)>([^<]{1,500})<\/\1:\2>/g;
+        var re = /<(?:([A-Za-z0-9]+):)?([A-Za-z0-9]+)(?:\s[^<>]*)?>([^<]{1,500})<\/(?:\1:)?\2>/g;
         var m;
         while ((m = re.exec(text))) {
           var value = m[3].trim();
@@ -1070,7 +1182,11 @@
           items.push(item(m[2], value, kind.label, e.name));
         }
       }
-      if (/\.(xml|rels)$/i.test(e.name)) {
+      if (isSignaturePart(e.name, odf) && !/_rels\//.test(e.name) && e.data.length) {
+        items.push(item('Digital signature', 'The signature holds the signer\'s certificate', kind.label, e.name));
+      }
+      if (/\.svg$/.test(lower)) items.push.apply(items, svgItems(new TextDecoder('utf-8', { fatal: false }).decode(e.data), kind.label, e.name));
+      if (/\.(xml|rels|vml)$/i.test(e.name)) {
         var xml = new TextDecoder('utf-8', { fatal: false }).decode(e.data);
         items.push.apply(items, officeIdentityItems(e.name, xml, kind.label, odf));
       }
@@ -1093,6 +1209,10 @@
           sub.items[s].source = e.name + ' → ' + sub.items[s].source;
           items.push(sub.items[s]);
         }
+      } else {
+        var opaque = opaquePart(e.name, e.data);
+        if (opaque === 'macros') items.push(item('Macros', 'Macro code can hold names and paths from the author\'s machine. It is left in place. Save the file without macros in Office if they are not needed.', kind.label, e.name));
+        if (opaque === 'object') items.push(item('Embedded object', 'An embedded object keeps its own author and path fields. It is left in place. Remove it in Office, or paste it as a picture.', kind.label, e.name));
       }
     }
     return items;
@@ -1102,7 +1222,8 @@
     var entries = await readZip(bytes);
     var notes = [];
     var kept = [];
-    var odf = kind.format === 'odt' || kind.format === 'ods' || kind.format === 'odp';
+    var odf = isOdf(kind.format);
+    var props = odf ? {} : propertyParts(entries);
     var blocksClear = false;
     if (odf) {
       for (var m = 0; m < entries.length; m++) {
@@ -1114,43 +1235,53 @@
       }
     }
     var plan = null;
+    var signed = false;
     if (!odf) {
       plan = planPrinterRemoval(entries);
       plan.dropped = {};
       for (var pp in plan.parts) plan.dropped[pp] = 1;
       for (var t = 0; t < entries.length; t++) {
-        if (/^docprops\/thumbnail\.[a-z0-9]+$/i.test(entries[t].name)) plan.dropped[entries[t].name] = 1;
+        if (props[entries[t].name] || /^docprops\/thumbnail\.[a-z0-9]+$/i.test(entries[t].name)) plan.dropped[entries[t].name] = 1;
+        if (isSignaturePart(entries[t].name, false)) plan.dropped[entries[t].name] = 1;
       }
     }
     for (var i = 0; i < entries.length; i++) {
       var e = entries[i];
       var lower = e.name.toLowerCase();
-      if (!odf && /^docprops\/(core|app|custom)\.xml$/.test(lower)) {
-        notes.push('Removed ' + e.name);
-        continue;
-      }
-      if (plan && plan.dropped[e.name]) {
+      if ((plan && plan.dropped[e.name]) || (odf && isSignaturePart(e.name, true))) {
+        if (isSignaturePart(e.name, odf)) signed = true;
         notes.push('Removed ' + e.name);
         continue;
       }
       var data = e.data;
-      if (odf && lower === 'meta.xml') {
+      if (odf && /(?:^|\/)meta\.xml$/.test(lower)) {
         data = EMPTY_ODF_META;
-        notes.push('Replaced meta.xml with an empty office:meta element.');
-      } else if (odf && (lower === 'content.xml' || lower === 'styles.xml')) {
+        notes.push('Replaced ' + e.name + ' with an empty office:meta element.');
+      } else if (odf && /(?:^|\/)(?:content|styles)\.xml$/.test(lower)) {
         var odfScrub = scrubOdfXml(data);
         if (odfScrub) {
           data = odfScrub;
           notes.push('Cleared change-tracking and comment author names and dates in ' + e.name);
         }
-      } else if (odf && lower === 'settings.xml') {
+      } else if (odf && /(?:^|\/)settings\.xml$/.test(lower)) {
         var setText = new TextDecoder('utf-8', { fatal: false }).decode(data);
         var setNext = setText.replace(ODF_SETTINGS_SCRUB, '$1$2');
         if (setNext !== setText) {
           data = new TextEncoder().encode(setNext);
-          notes.push('Cleared the printer and data source names in settings.xml');
+          notes.push('Cleared the printer and data source names in ' + e.name);
         }
-      } else if (!odf && /\.(xml|rels)$/i.test(e.name)) {
+      } else if (/\.svg$/.test(lower)) {
+        var svgText = new TextDecoder('utf-8', { fatal: false }).decode(data);
+        var svgNext = scrubSvg(svgText);
+        if (svgNext !== svgText) {
+          data = new TextEncoder().encode(svgNext);
+          notes.push('Removed editor data from ' + e.name);
+        }
+        if (/data:image\/(?!svg)/i.test(svgNext)) {
+          notes.push('Could not check the picture stored inside ' + e.name + '.');
+          blocksClear = true;
+        }
+      } else if (!odf && /\.(xml|rels|vml)$/i.test(e.name)) {
         var scrub = scrubOfficeXml(e.name, data, plan);
         if (scrub.changed) {
           data = scrub.data;
@@ -1171,6 +1302,9 @@
           notes.push('Left embedded ' + e.name + ' (' + nested.label + ') as it was: ' + stripped.reason);
           blocksClear = true;
         }
+      } else if (opaquePart(e.name, data)) {
+        notes.push('Could not look inside ' + e.name + '. It was left as it was.');
+        blocksClear = true;
       }
       kept.push({ name: e.name, data: data });
     }
@@ -1181,6 +1315,7 @@
         return 0;
       });
     }
+    if (signed) notes.push('Removed the digital signature. Rewriting the file breaks it, and it holds the signer\'s certificate.');
     if (!notes.length) notes.push('No document properties were found.');
     return okResult(kind.format, 'full', writeZip(kept), notes, blocksClear);
   }
@@ -1676,10 +1811,141 @@
     var st = dict.get('Subtype');
     return !!(st && st.type === 'name' && PDF_MARKUP[st.name] && dict.get('Rect'));
   }
-  function pdfOmitKeys(dict) {
+  function pdfResolve(v, objects) {
+    if (v && v.type === 'ref') { var o = objects.get(v.id); return o ? o.value : null; }
+    return v;
+  }
+  /* A signature dictionary names the signer, the place, the reason, and the
+     time, and carries the signer's certificate. */
+  function pdfIsSignature(v) {
+    if (!v || v.type !== 'dict') return false;
+    var t = v.get('Type');
+    if (t && t.type === 'name' && (t.name === 'Sig' || t.name === 'DocTimeStamp')) return true;
+    return !!(v.get('ByteRange') && v.get('Contents'));
+  }
+
+  /* Every object that can still be reached from the given ones. omitted maps an
+     object id to the dictionary keys that will not be written. */
+  function pdfReachable(objects, from, omitted) {
+    var seen = new Set();
+    var stack = from.slice();
+    function collect(v, omit) {
+      if (!v) return;
+      if (v.type === 'ref') stack.push(v.id);
+      else if (v.type === 'array') for (var i = 0; i < v.items.length; i++) collect(v.items[i]);
+      else if (v.type === 'dict') for (var e = 0; e < v.entries.length; e++) if (!omit || !omit[v.entries[e].name]) collect(v.entries[e].value);
+    }
+    while (stack.length) {
+      var id = stack.pop();
+      if (seen.has(id) || !objects.has(id)) continue;
+      seen.add(id);
+      collect(objects.get(id).value, omitted[id]);
+    }
+    return seen;
+  }
+
+  function ascii85(data) {
+    var out = [];
+    var group = [];
+    for (var i = 0; i < data.length; i++) {
+      var c = data[i];
+      if (isWs(c)) continue;
+      if (c === 126) break;
+      if (c === 122 && !group.length) { out.push(0, 0, 0, 0); continue; }
+      if (c < 33 || c > 117) throw new Error('Bad ASCII85 data.');
+      group.push(c - 33);
+      if (group.length === 5) { flush(4); group = []; }
+    }
+    if (group.length === 1) throw new Error('Bad ASCII85 data.');
+    if (group.length) {
+      var keep = group.length - 1;
+      while (group.length < 5) group.push(84);
+      flush(keep);
+    }
+    function flush(n) {
+      var v = 0;
+      for (var g = 0; g < 5; g++) v = v * 85 + group[g];
+      for (var b = 0; b < n; b++) out.push(Math.floor(v / Math.pow(256, 3 - b)) & 255);
+    }
+    return Uint8Array.from(out);
+  }
+  function asciiHex(data) {
+    var s = latin1(data).split('>')[0].replace(/\s+/g, '');
+    if (/[^0-9A-Fa-f]/.test(s)) throw new Error('Bad hexadecimal data.');
+    if (s.length % 2) s += '0';
+    var out = new Uint8Array(s.length / 2);
+    for (var i = 0; i < out.length; i++) out[i] = parseInt(s.substr(i * 2, 2), 16);
+    return out;
+  }
+
+  var JP2_SIG = [0, 0, 0, 0x0c, 0x6a, 0x50, 0x20, 0x20];
+  /* JPEG 2000 boxes that hold text and application data, not picture data. */
+  var JP2_DROP = { 'xml ': 1, uuid: 1, uinf: 1 };
+  function jp2Boxes(data) {
+    if (!startsWith(data, JP2_SIG)) return [];
+    var boxes = parseBoxes(data, 0, data.length);
+    if (!boxes.length || boxes[boxes.length - 1].end !== data.length) throw new Error('Damaged JPEG 2000 file.');
+    return boxes;
+  }
+
+  /* A picture stream whose last filter is a picture format. The filters in
+     front of it only wrap the picture file, and are undone here. Returns null
+     for any other stream. Throws when the wrapping cannot be undone. */
+  async function pdfPicture(obj) {
+    if (!obj.stream || !obj.value || obj.value.type !== 'dict') return null;
+    var filters = filtersOf(obj.value);
+    var last = filters[filters.length - 1];
+    var jpeg = last === 'DCTDecode' || last === 'DCT';
+    if (!jpeg && last !== 'JPXDecode') return null;
+    var parms = obj.value.get('DecodeParms') || obj.value.get('DP');
+    function parmsAt(i) {
+      var p = parms && parms.type === 'array' ? parms.items[i] : (filters.length === 1 ? parms : null);
+      return p && p.type !== 'keyword' ? p : null;
+    }
+    var data = obj.stream;
+    for (var i = 0; i < filters.length - 1; i++) {
+      var f = filters[i];
+      if (f === 'FlateDecode' || f === 'Fl') {
+        data = await inflate(data, 'deflate');
+        var p = parmsAt(i);
+        if (p && p.type !== 'dict') throw new Error('Unsupported filter parameters.');
+        if (p && p.get('Predictor') && p.get('Predictor').num !== 1) {
+          data = undoPredictor(data, p.get('Columns') ? p.get('Columns').num : 1, p.get('Predictor').num);
+        }
+      } else if (f === 'ASCII85Decode' || f === 'A85') data = ascii85(data);
+      else if (f === 'ASCIIHexDecode' || f === 'AHx') data = asciiHex(data);
+      else throw new Error('Unsupported filter in front of a picture.');
+    }
+    if (jpeg && !(data[0] === 0xff && data[1] === 0xd8)) throw new Error('Not a JPEG.');
+    var own = parmsAt(filters.length - 1);
+    return { jpeg: jpeg, data: data, filter: '/' + (jpeg ? 'DCTDecode' : 'JPXDecode'), parms: own ? latin1(own.raw) : null };
+  }
+
+  async function scanPdfPictures(loaded) {
+    var items = [];
+    for (var pair of loaded.objects) {
+      if (items.length >= 60) break;
+      var found = [];
+      try {
+        var pic = await pdfPicture(pair[1]);
+        if (!pic) continue;
+        if (pic.jpeg) found = scanJpeg(pic.data);
+        else found = jp2Boxes(pic.data).filter(function (b) { return JP2_DROP[b.type]; }).map(function (b) {
+          return item('JPEG 2000 ' + b.type.trim() + ' box', 'Metadata box (' + b.size + ' bytes)', 'PDF', 'JPEG 2000');
+        });
+      } catch (e) { continue; /* The stripper keeps such a file from being called clear. */ }
+      for (var i = 0; i < found.length; i++) {
+        found[i].source = 'PDF object ' + pair[0] + ' → ' + found[i].source;
+        items.push(found[i]);
+      }
+    }
+    return items;
+  }
+
+  function pdfOmitKeys(dict, objects) {
     var keys = {};
     var any = false;
-    var out = { keys: keys, annot: false, priv: false };
+    var out = { keys: keys, annot: false, priv: false, sig: false };
     function drop(name, flag) {
       if (dict.get(name)) { keys[name] = 1; any = true; if (flag) out[flag] = true; }
     }
@@ -1688,6 +1954,9 @@
     var typeName = type && type.type === 'name' ? type.name : '';
     if (dict.get('PieceInfo')) { drop('PieceInfo', 'priv'); drop('LastModified', 'priv'); }
     else if (typeName === 'Page' || typeName === 'Catalog') drop('LastModified', 'priv');
+    if (pdfIsSignature(pdfResolve(dict.get('V'), objects))) drop('V', 'sig');
+    /* Certification references and the store of signer certificates. */
+    if (typeName === 'Catalog') { drop('Perms', 'sig'); drop('DSS', 'sig'); }
     if (typeName !== 'Metadata') {
       var meta = dict.get('Metadata');
       if (meta && meta.type === 'ref') drop('Metadata');
@@ -1724,11 +1993,40 @@
       if (d.get('LastModified') && (d.get('PieceInfo') || typeName === 'Page' || typeName === 'Catalog')) {
         items.push(item('LastModified', pdfValueText(d.get('LastModified')).trim() || 'Last-modified time', 'PDF', where));
       }
+      if (pdfIsSignature(d)) {
+        items.push(item('Digital signature', 'The signature holds the signer\'s certificate', 'PDF', where));
+        [['Name', 'Signer'], ['Location', 'Signing location'], ['Reason', 'Signing reason'], ['ContactInfo', 'Signer contact'], ['M', 'Signing date']].forEach(function (k) {
+          var text = pdfValueText(d.get(k[0])).trim();
+          if (text) items.push(item(k[1], text, 'PDF', where));
+        });
+      }
+      if (typeName === 'Catalog' && (d.get('DSS') || d.get('Perms'))) items.push(item('Digital signature', 'Signature certificates or permissions', 'PDF', where));
       if (typeName === 'Filespec' || d.get('EF')) {
         var fname = pdfValueText(d.get('UF') || d.get('F')).trim();
         items.push(item('Attachment', (fname || 'Embedded file') + '. Attachments are left in place. Remove the attachment in a PDF editor if it should not be shared.', 'PDF', where));
       }
     });
+    /* Objects the document no longer uses, usually an earlier version of
+       something. A viewer does not show them, but they are still in the file. */
+    var start = [];
+    ['Root', 'Info'].forEach(function (k) { var r = loaded.trailer.get(k); if (r && r.type === 'ref') start.push(r.id); });
+    var used = pdfReachable(loaded.objects, start, {});
+    var unused = 0;
+    loaded.objects.forEach(function (obj, id) {
+      var d = obj.value;
+      var t = d && d.type === 'dict' ? d.get('Type') : null;
+      if (used.has(id) || !d || (t && t.type === 'name' && (t.name === 'ObjStm' || t.name === 'XRef'))) return;
+      /* Web-optimized files carry a layout table and a hint stream. */
+      if (d.type === 'dict' && (d.get('Linearized') || (obj.stream && d.get('S') && d.get('S').type === 'number'))) return;
+      unused++;
+      if (d.type !== 'dict' || t || items.length >= MAX) return;
+      ['Author', 'Title', 'Subject', 'Keywords', 'Creator', 'Producer', 'CreationDate', 'ModDate'].forEach(function (k) {
+        var v = d.get(k);
+        var text = v && (v.type === 'string' || v.type === 'hex') ? pdfValueText(v).trim() : '';
+        if (text) items.push(item(k, text, 'PDF', 'unused PDF object ' + id));
+      });
+    });
+    if (unused) items.push(item('Unused objects', unused + ' object' + (unused === 1 ? '' : 's') + ' the document no longer uses. They can hold earlier versions.', 'PDF', 'PDF'));
     return items;
   }
 
@@ -1756,45 +2054,75 @@
     }
     var annotCleared = 0;
     var privateCleared = 0;
-    objects.forEach(function (obj, id) {
-      if (!obj.value || obj.value.type !== 'dict') return;
-      if (infoRef && infoRef.type === 'ref' && id === infoRef.id) return;
+    var signatures = 0;
+    /* Keys that are not written for an object, so what they pointed at is not
+       kept alive by them. */
+    var omitted = {};
+    if (infoRef && infoRef.type === 'ref' && objects.get(infoRef.id) && objects.get(infoRef.id).value.type === 'dict') {
+      omitted[infoRef.id] = {};
+      objects.get(infoRef.id).value.entries.forEach(function (e) { omitted[infoRef.id][e.name] = 1; });
+    }
+    for (var pair of objects) {
+      var id = pair[0];
+      var obj = pair[1];
+      if (!obj.value || obj.value.type !== 'dict') continue;
+      if (infoRef && infoRef.type === 'ref' && id === infoRef.id) continue;
       /* Reviewer names and times on comments and markup, application private
-         data, and per-object Metadata references. The keys are optional, so
-         the dictionary is written again without them. */
-      var omit = pdfOmitKeys(obj.value);
+         data, signatures, and per-object Metadata references. The keys are
+         optional, so the dictionary is written again without them. */
+      var omit = pdfOmitKeys(obj.value, objects);
       if (omit) {
         var dictOut = emitDict(obj.value, omit.keys, obj.stream ? { Length: String(obj.stream.length) } : null);
         var objHead = obj.id + ' ' + (obj.gen || 0) + ' obj\n' + dictOut;
         replacement[id] = obj.stream
           ? concat([fromLatin1(objHead + '\nstream\n'), obj.stream, fromLatin1('\nendstream\nendobj\n')])
           : fromLatin1(objHead + '\nendobj\n');
+        omitted[id] = Object.assign({}, omit.keys, obj.stream ? { Length: 1 } : null);
         if (omit.annot) annotCleared++;
         if (omit.priv) privateCleared++;
+        if (omit.sig) signatures++;
       }
       var type = obj.value.get('Type');
       if (type && type.type === 'name' && (type.name === 'Metadata' || type.name === 'XRef' || type.name === 'ObjStm')) skip[id] = 1;
-      var subtype = obj.value.get('Subtype');
-      var filters = filtersOf(obj.value);
-      if (obj.stream && subtype && subtype.type === 'name' && subtype.name === 'Image' && filters.length === 1 && filters[0] === 'DCTDecode' && obj.stream[0] === 0xff && obj.stream[1] === 0xd8) {
-        var stripped;
-        try {
-          stripped = stripJpeg(obj.stream);
-        } catch (err) {
-          /* One picture the JPEG walker cannot follow should not stop the whole
-             document. It is left as it was, and the result is not called clear. */
-          imageTrouble++;
-          return;
+      if (!obj.stream) continue;
+      var pic = null;
+      var stripped = null;
+      try {
+        pic = await pdfPicture(obj);
+        if (!pic) continue;
+        if (pic.jpeg) stripped = stripJpeg(pic.data).bytes;
+        else {
+          var keepBoxes = jp2Boxes(pic.data).filter(function (b) { return !JP2_DROP[b.type]; });
+          stripped = keepBoxes.length ? concat(keepBoxes.map(function (b) { return pic.data.subarray(b.start, b.end); })) : pic.data;
         }
-        if (stripped.bytes.length !== obj.stream.length || indexOfBytes(obj.stream, [0x45, 0x78, 0x69, 0x66, 0x00, 0x00]) >= 0) {
-          var dictText = emitDict(obj.value, omit ? omit.keys : null, { Length: String(stripped.bytes.length) });
-          var head = fromLatin1(obj.id + ' ' + obj.gen + ' obj\n' + dictText + '\nstream\n');
-          var tail = fromLatin1('\nendstream\nendobj\n');
-          replacement[id] = concat([head, stripped.bytes, tail]);
-          notes.push('Stripped EXIF from an embedded JPEG (object ' + id + ').');
-        }
+      } catch (err) {
+        /* One picture this code cannot follow should not stop the whole
+           document. It is left as it was, and the result is not called clear. */
+        imageTrouble++;
+        continue;
       }
+      if (stripped.length === pic.data.length) continue;
+      /* The picture is written with its own filter only. */
+      var keys = Object.assign({}, omit ? omit.keys : null, { Filter: 1, DecodeParms: 1, DP: 1 });
+      var dictText = emitDict(obj.value, keys, { Length: String(stripped.length) }).replace(/ >>$/, ' /Filter ' + pic.filter + (pic.parms ? ' /DecodeParms ' + pic.parms : '') + ' >>');
+      replacement[id] = concat([fromLatin1(obj.id + ' ' + (obj.gen || 0) + ' obj\n' + dictText + '\nstream\n'), stripped, fromLatin1('\nendstream\nendobj\n')]);
+      omitted[id] = Object.assign({}, keys, { Length: 1 });
+      if (pic.parms) delete omitted[id].DecodeParms;
+      notes.push(pic.jpeg ? 'Stripped EXIF from an embedded JPEG (object ' + id + ').' : 'Removed metadata boxes from an embedded JPEG 2000 picture (object ' + id + ').');
+    }
+    /* Only what the document still uses is written. An object that an update
+       replaced or dropped is an earlier version of the content. */
+    var start = [rootRef.id];
+    if (infoRef && infoRef.type === 'ref') start.push(infoRef.id);
+    var used = pdfReachable(objects, start, omitted);
+    var unused = 0;
+    objects.forEach(function (obj, id) {
+      if (used.has(id) || skip[id]) return;
+      skip[id] = 1;
+      unused++;
     });
+    if (signatures) notes.push('Removed the digital signature. Rewriting the file breaks it, and it holds the signer\'s name and certificate. A printed "signed by" block on the page is page content and stays.');
+    if (unused) notes.push('Left out ' + unused + ' object' + (unused === 1 ? '' : 's') + ' the document no longer uses.');
     if (annotCleared) notes.push('Cleared the author, date, and id on ' + annotCleared + ' comment or markup annotation' + (annotCleared === 1 ? '' : 's') + '.');
     if (privateCleared) notes.push('Removed application private data (PieceInfo) and last-modified times from ' + privateCleared + ' object' + (privateCleared === 1 ? '' : 's') + '.');
     if (!notes.length) notes.push('No document information dictionary or metadata stream was found. The file was still rewritten without incremental-update history.');
@@ -1839,7 +2167,7 @@
     trailerText += ' >>\nstartxref\n' + xrefAt + '\n%%EOF\n';
     chunks.push(fromLatin1(xref + trailerText));
     notes.push('Flattened the cross-reference table so earlier incremental copies of metadata are not kept.');
-    if (imageTrouble) notes.push(imageTrouble + ' embedded JPEG image(s) could not be parsed and were left as they were. Metadata inside them, if any, is still there.');
+    if (imageTrouble) notes.push(imageTrouble + ' embedded picture(s) could not be parsed and were left as they were. Metadata inside them, if any, is still there.');
     return okResult('pdf', 'full', concat(chunks), notes, imageTrouble > 0);
   }
 
@@ -1909,7 +2237,7 @@
       else if (detected.format === 'pdf') items = items.concat(await scanPdfLight(bytes));
       else if (detected.format === 'mp3') items = scanMp3(bytes);
       else if (detected.format === 'mp4' || detected.format === 'mov' || detected.format === 'm4a') items = scanQt(bytes);
-      else if (detected.format === 'docx' || detected.format === 'xlsx' || detected.format === 'pptx' || detected.format === 'odt' || detected.format === 'ods' || detected.format === 'odp') items = await scanOffice(bytes, depth);
+      else if (isOoxml(detected.format) || isOdf(detected.format)) items = await scanOffice(bytes, depth);
       else notes.push(detected.format === 'bigtiff' ? 'BigTIFF is recognized and left untouched.' : 'This file type is not supported.');
     } catch (e) {
       notes.push('Scan failed: ' + e.message);
@@ -1948,6 +2276,7 @@
         items.push.apply(items, parseXmp(data, 'PDF XMP'));
       }
       items.push.apply(items, scanPdfObjects(loaded));
+      items.push.apply(items, await scanPdfPictures(loaded));
     } catch (e) {
       items.push(item('PDF', 'Could not fully parse this PDF (' + e.message + ')', 'PDF', 'PDF'));
     }
@@ -1998,6 +2327,7 @@
         : detected.format === 'avif' ? 'AVIF is not a v1 format. The file was not modified.'
         : detected.format === 'zip' && detected.reason ? 'This ZIP could not be read (' + detected.reason + '). It was not modified.'
         : detected.format === 'zip' ? 'This ZIP is not an Office or ODF package. It was not modified.'
+        : detected.format === 'xlsb' ? 'XLSB workbooks are stored as binary records this tool does not read. Save it as XLSX first. The file was not modified.'
         : 'Unsupported file type. The file was not modified.';
       return failResult(detected.format, why);
     }
@@ -2026,7 +2356,7 @@
       if (detected.format === 'pdf') return await stripPdf(bytes);
       if (detected.format === 'mp3') return stripMp3(bytes);
       if (detected.format === 'mp4' || detected.format === 'mov' || detected.format === 'm4a') return stripIsoBmff(bytes, detected.format);
-      if (detected.format === 'docx' || detected.format === 'xlsx' || detected.format === 'pptx' || detected.format === 'odt' || detected.format === 'ods' || detected.format === 'odp') {
+      if (isOoxml(detected.format) || isOdf(detected.format)) {
         return await stripOffice(bytes, detected, depth);
       }
     } catch (e) {
@@ -2054,7 +2384,9 @@
       return {
         level: 'unverified',
         title: 'Not certified',
-        detail: 'Re-scan found no known metadata. This format is best effort, so the file is not certified clean. Check it with another tool before you rely on it.'
+        detail: stripped.support === 'full'
+          ? 'Re-scan found no known metadata, but part of this file could not be checked. The notes say which part. Check it with another tool before you rely on it.'
+          : 'Re-scan found no known metadata. This format is best effort, so the file is not certified clean. Check it with another tool before you rely on it.'
       };
     }
     return {
@@ -2066,7 +2398,9 @@
 
   var EXTENSIONS = {
     jpeg: '.jpg', png: '.png', webp: '.webp', gif: '.gif', tiff: '.tif', heic: '.heic',
-    pdf: '.pdf', docx: '.docx', xlsx: '.xlsx', pptx: '.pptx', odt: '.odt', ods: '.ods', odp: '.odp',
+    pdf: '.pdf', docx: '.docx', docm: '.docm', dotx: '.dotx', dotm: '.dotm',
+    xlsx: '.xlsx', xlsm: '.xlsm', xltx: '.xltx', xltm: '.xltm',
+    pptx: '.pptx', pptm: '.pptm', potx: '.potx', potm: '.potm', ppsx: '.ppsx', ppsm: '.ppsm', odt: '.odt', ods: '.ods', odp: '.odp',
     mp3: '.mp3', mp4: '.mp4', mov: '.mov', m4a: '.m4a'
   };
 
