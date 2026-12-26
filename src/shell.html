@@ -244,16 +244,16 @@ footer a { color: var(--accent); }
   <table>
     <thead><tr><th scope="col">Format</th><th scope="col">Lossless behavior</th><th scope="col">Level</th></tr></thead>
     <tbody>
-      <tr><th scope="row">JPEG</th><td>Removes APP segments, except the Adobe APP14 color marker, and comments.</td><td>Full</td></tr>
+      <tr><th scope="row">JPEG</th><td>Removes APP segments, except the Adobe APP14 color marker, comments, and segments no decoder needs.</td><td>Full</td></tr>
       <tr><th scope="row">PNG</th><td>Removes text, time, EXIF, ICC, and other non-rendering chunks.</td><td>Full</td></tr>
       <tr><th scope="row">WebP</th><td>Removes EXIF, XMP, and ICC chunks and clears those VP8X flags.</td><td>Full</td></tr>
-      <tr><th scope="row">GIF</th><td>Removes comments and application extensions, and keeps animation blocks.</td><td>Full</td></tr>
+      <tr><th scope="row">GIF</th><td>Removes comments, application extensions, and unrecognized extensions, and keeps animation blocks.</td><td>Full</td></tr>
       <tr><th scope="row">TIFF</th><td>Rebuilds baseline TIFF IFDs with image tags only. BigTIFF is refused.</td><td>Full</td></tr>
       <tr><th scope="row">HEIC</th><td>Zeros known Exif and XMP item extents. Offsets stay put.</td><td>Best effort</td></tr>
-      <tr><th scope="row">PDF</th><td>Rewrites unencrypted files, clears Info and XMP, strips embedded JPEG EXIF.</td><td>Full when the file parses</td></tr>
-      <tr><th scope="row">DOCX, XLSX, PPTX</th><td>Drops docProps, clears author attributes, strips embedded images.</td><td>Full</td></tr>
+      <tr><th scope="row">PDF</th><td>Rewrites unencrypted files, clears Info and XMP, strips embedded JPEG EXIF, and removes signatures and objects no longer in use.</td><td>Full when the file parses</td></tr>
+      <tr><th scope="row">DOCX, XLSX, PPTX, and their template and macro-enabled kinds</th><td>Drops document properties and signatures, clears author attributes, strips embedded images. Macros and embedded objects are reported and left in place.</td><td>Full</td></tr>
       <tr><th scope="row">ODT, ODS, ODP</th><td>Replaces meta.xml with an empty office:meta.</td><td>Full</td></tr>
-      <tr><th scope="row">MP3</th><td>Removes ID3v2, ID3v1, and APEv2.</td><td>Full</td></tr>
+      <tr><th scope="row">MP3</th><td>Removes ID3v2, ID3v1, Lyrics3, and APEv2.</td><td>Full</td></tr>
       <tr><th scope="row">MP4, MOV, M4A</th><td>Removes user-data, iTunes metadata, and XMP, then fixes chunk offsets.</td><td>Best effort</td></tr>
     </tbody>
   </table>

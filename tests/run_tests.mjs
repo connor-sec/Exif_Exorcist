@@ -807,6 +807,147 @@ function buildPdf(objs) {
   assert(rw.stripped.ok && rw.stripped.notes.some((n) => /orientation flag \(value 6\)/.test(n)), 'WebP orientation loss is noted: ' + (rw.stripped.reason || rw.stripped.notes.join(' | ')));
 }
 
+/* ------------------------------------------------------------------ missed metadata
+   Each of these files used to come back as "No metadata detected" with the
+   planted name still inside. "Jane Doe" and "SECRET" must be gone, or the
+   result must not be clear. */
+
+function holds(bytes, text) { return str(bytes).includes(text); }
+const exifJpeg = read('sample.jpg');
+
+{ // PDF: a picture wrapped in more than one filter is stripped too.
+  const { deflateSync } = await import('zlib');
+  const page = [3, '<< /Type /Pages /Kids [4 0 R] /Count 1 >>'];
+  const leaf = [4, '<< /Type /Page /Parent 3 0 R /MediaBox [0 0 200 200] /Resources << /XObject << /I 5 0 R >> >> >>'];
+  const head = '<< /Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceRGB /BitsPerComponent 8 ';
+  const wraps = {
+    'Flate': ['[/FlateDecode /DCTDecode] /DecodeParms [null << /ColorTransform 1 >>]', str(new Uint8Array(deflateSync(exifJpeg)))],
+    'hex': ['[/ASCIIHexDecode /DCTDecode]', Buffer.from(exifJpeg).toString('hex') + '>'],
+    'plain array': ['[/DCTDecode]', str(exifJpeg)]
+  };
+  for (const [name, [filter, data]] of Object.entries(wraps)) {
+    const pdf = buildPdf([[1, '<< /Type /Catalog /Pages 3 0 R >>'], [2, '<< >>'], page, leaf,
+      [5, head + '/Filter ' + filter + ' /Length ' + data.length + ' >>\nstream\n' + data + '\nendstream']]);
+    const before = await EE.scan(pdf);
+    assert(before.items.some((i) => i.tag === 'GPSLatitude' && /PDF object 5/.test(i.source)), 'PDF ' + name + ' picture metadata is reported');
+    const r = await run(pdf);
+    assert(r.verdict.level === 'clear', 'PDF ' + name + ' picture verdict ' + r.verdict.level + ' ' + JSON.stringify(r.after.items.map((i) => i.tag)));
+    const out = str(r.stripped.bytes);
+    assert(/\/Filter \/DCTDecode/.test(out) && !/FlateDecode|ASCIIHex/.test(out), 'PDF ' + name + ' picture is written with its own filter');
+    if (name === 'Flate') assert(/\/DecodeParms << \/ColorTransform 1 >>/.test(out), 'the JPEG parameters are kept');
+    const at = out.indexOf('stream\n\xff\xd8') + 7;
+    const jpg = r.stripped.bytes.subarray(at, out.indexOf('\nendstream', at));
+    assert((await EE.scan(jpg)).items.length === 0, 'PDF ' + name + ' picture itself scans empty');
+  }
+  // LZW is not undone. The file must not be called clear.
+  const lzw = buildPdf([[1, '<< /Type /Catalog /Pages 3 0 R >>'], [2, '<< >>'], page, leaf, [5, head + '/Filter [/LZWDecode /DCTDecode] /Length 4 >>\nstream\nabcd\nendstream']]);
+  assert((await run(lzw)).verdict.level === 'unverified', 'a PDF picture that cannot be unwrapped is not certified');
+  // JPEG 2000 boxes.
+  const box = (type, body) => { const b = cat(new Uint8Array(4), bin(type), body); new DataView(b.buffer).setUint32(0, b.length); return b; };
+  const jp2 = str(cat(box('jP  ', Uint8Array.of(0x0d, 0x0a, 0x87, 0x0a)), box('ftyp', bin('jp2 ')), box('xml ', bin('<a>Jane Doe</a>')), box('jp2c', Uint8Array.of(0xff, 0x4f, 0xff, 0xd9))));
+  const rj = await run(buildPdf([[1, '<< /Type /Catalog /Pages 3 0 R >>'], [2, '<< >>'], page, leaf, [5, head + '/Filter /JPXDecode /Length ' + jp2.length + ' >>\nstream\n' + jp2 + '\nendstream']]));
+  assert(rj.verdict.level === 'clear' && !holds(rj.stripped.bytes, 'Jane Doe') && holds(rj.stripped.bytes, 'jp2c'), 'JPEG 2000 text boxes are removed and the picture stays: ' + rj.verdict.level);
+}
+
+{ // PDF: objects an update left behind, and digital signatures.
+  const base = [[1, '<< /Type /Catalog /Pages 3 0 R /AcroForm << /Fields [5 0 R] /SigFlags 3 >> /Perms << /DocMDP 6 0 R >> >>'], [2, '<< /Producer (Test) >>'],
+    [3, '<< /Type /Pages /Kids [4 0 R] /Count 1 >>'], [4, '<< /Type /Page /Parent 3 0 R /MediaBox [0 0 200 200] /Annots [5 0 R] >>'],
+    [5, '<< /Type /Annot /Subtype /Widget /FT /Sig /T (Signature1) /Rect [0 0 0 0] /V 6 0 R >>'],
+    [6, '<< /Type /Sig /Filter /Adobe.PPKLite /Name (Jane Doe) /Location (SECRETPLACE) /ContactInfo (jane@example.com) /M (D:20261225) /ByteRange [0 0 0 0] /Contents <00> >>'],
+    [7, '<< /Author (Jane Doe) /Creator (SECRETAPP) >>']];
+  const pdf = buildPdf(base);
+  const before = await EE.scan(pdf);
+  assert(before.items.some((i) => i.tag === 'Signer' && i.value === 'Jane Doe') && before.items.some((i) => i.tag === 'Signing location'), 'the PDF signer and place are reported');
+  assert(before.items.some((i) => i.tag === 'Author' && /unused PDF object 7/.test(i.source)), 'an old PDF information dictionary is reported');
+  const r = await run(pdf);
+  assert(r.verdict.level === 'clear', 'PDF leftovers verdict ' + r.verdict.level + ' ' + JSON.stringify(r.after.items.map((i) => i.tag)));
+  assert(!/Jane Doe|SECRET|jane@|ByteRange|DocMDP/.test(str(r.stripped.bytes)), 'the signature and the unused objects are gone');
+  assert(/\/T \(Signature1\)/.test(str(r.stripped.bytes)), 'the signature field stays');
+  assert(r.stripped.notes.some((n) => /digital signature/.test(n)) && r.stripped.notes.some((n) => /no longer uses/.test(n)), 'both are noted');
+}
+
+{ // Office: property parts outside docProps, macros, objects, pictures, signatures, and the file kind.
+  const types = (main, more = '') => enc.encode('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' + more + '<Override PartName="/word/document.xml" ContentType="' + main + '"/></Types>');
+  const DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml';
+  const DOCM = 'application/vnd.ms-word.document.macroEnabled.main+xml';
+  const doc = { name: 'word/document.xml', data: enc.encode('<w:document/>') };
+  const rels = (more) => ({ name: '_rels/.rels', data: enc.encode('<Relationships>' + more + '</Relationships>') });
+  const core = enc.encode('<cp:coreProperties xmlns:dc="d" xmlns:cp="c"><dc:creator>Jane Doe</dc:creator></cp:coreProperties>');
+  const pack = (main, parts) => EE.writeZip([{ name: '[Content_Types].xml', data: types(main) }, doc, ...parts]);
+  const ole = cat(Uint8Array.of(0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1), bin('Jane Doe'));
+
+  const net = pack(DOCX, [rels('<Relationship Id="r2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="/package/services/metadata/core-properties/a.psmdcp"/>'),
+    { name: 'package/services/metadata/core-properties/a.psmdcp', data: core }]);
+  assert((await EE.scan(net)).items.some((i) => i.tag === 'creator' && i.value === 'Jane Doe'), 'an author in a psmdcp part is reported');
+  const rn = await run(net);
+  assert(rn.verdict.level === 'clear' && !zipNames(rn.stripped.bytes).some((n) => /psmdcp/.test(n)), 'the psmdcp part is removed: ' + rn.verdict.level);
+  assert(!/psmdcp/.test(zipText(rn.stripped.bytes, '_rels/.rels')), 'and its relationship');
+
+  const app = pack(DOCX, [{ name: 'docProps/app.xml', data: enc.encode('<Properties xmlns="p"><Company>Acme Secret</Company></Properties>') }]);
+  assert((await EE.scan(app)).items.some((i) => i.tag === 'Company'), 'an unprefixed property such as Company is reported');
+
+  const ro = await run(pack(DOCX, [{ name: 'word/embeddings/oleObject1.bin', data: ole }]));
+  assert(ro.verdict.level === 'residual' && ro.after.items.some((i) => i.tag === 'Embedded object'), 'an embedded OLE object blocks a clear result: ' + ro.verdict.level);
+  const rm = await run(pack(DOCM, [{ name: 'word/vbaProject.bin', data: ole }]));
+  assert(rm.verdict.level === 'residual' && rm.after.items.some((i) => i.tag === 'Macros'), 'macros block a clear result: ' + rm.verdict.level);
+  assert(rm.stripped.format === 'docm' && EE.extensionFor(rm.stripped.format) === '.docm', 'a macro-enabled document keeps its extension, got ' + rm.stripped.format);
+  const re = await run(pack(DOCX, [{ name: 'word/media/image1.emf', data: bin('\x01\x00\x00\x00picture') }]));
+  assert(re.verdict.level === 'unverified' && /could not be checked/.test(re.verdict.detail), 'a part that cannot be read is not certified: ' + re.verdict.level);
+  const rx = await run(pack('application/vnd.ms-excel.sheet.binary.macroEnabled.main', []));
+  assert(!rx.stripped.ok && /XLSB/.test(rx.stripped.reason), 'XLSB is refused');
+
+  const svg = '<svg xmlns="s"><!-- by Jane Doe --><style><!-- .a{fill:red} --></style><metadata><dc:creator>Jane Doe</dc:creator></metadata><g inkscape:export-filename="/home/jane/x.png"/><path d="M0 0"/></svg>';
+  const rs = await run(pack(DOCX, [{ name: 'word/media/image1.svg', data: enc.encode(svg) }]));
+  const outSvg = zipText(rs.stripped.bytes, 'word/media/image1.svg');
+  assert(rs.verdict.level === 'clear' && !/Jane|jane/.test(outSvg) && /<path d="M0 0"\/>/.test(outSvg) && /fill:red/.test(outSvg), 'SVG editor data is removed and the drawing stays: ' + rs.verdict.level + outSvg);
+
+  const rg = await run(pack(DOCX, [rels('<Relationship Id="s" Type="http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/origin" Target="_xmlsignatures/origin.sigs"/>'),
+    { name: '_xmlsignatures/origin.sigs', data: new Uint8Array(0) }, { name: '_xmlsignatures/sig1.xml', data: enc.encode('<Signature>Jane Doe</Signature>') }]));
+  assert(rg.verdict.level === 'clear' && !zipNames(rg.stripped.bytes).some((n) => /xmlsignatures/.test(n)) && !/origin/.test(zipText(rg.stripped.bytes, '_rels/.rels')), 'an Office signature is removed: ' + rg.verdict.level);
+
+  const meta = enc.encode('<office:document-meta xmlns:office="o" xmlns:dc="d"><office:meta><dc:creator>Jane Doe</dc:creator></office:meta></office:document-meta>');
+  const odt = EE.writeZip([{ name: 'mimetype', data: bin('application/vnd.oasis.opendocument.text') }, { name: 'content.xml', data: enc.encode('<a/>') }, { name: 'Object 1/meta.xml', data: meta }]);
+  assert((await EE.scan(odt)).items.some((i) => i.tag === 'creator' && i.source === 'Object 1/meta.xml'), 'an author inside an ODF object is reported');
+  const rd = await run(odt);
+  assert(rd.verdict.level === 'clear' && !/Jane/.test(zipText(rd.stripped.bytes, 'Object 1/meta.xml')), 'metadata inside an ODF object is removed: ' + rd.verdict.level);
+}
+
+{ // GIF, JPEG, WebP, and MP3: data in blocks that no decoder needs.
+  const gifHead = cat(bin('GIF89a'), Uint8Array.of(1, 0, 1, 0, 0x80, 0, 0), Uint8Array.of(0, 0, 0, 255, 255, 255));
+  const image = Uint8Array.of(0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 0x01, 0);
+  const loop = cat(Uint8Array.of(0x21, 0xff, 11), bin('NETSCAPE2.0'), Uint8Array.of(3, 1, 5, 0));
+  const odd = cat(Uint8Array.of(0x21, 0x55, 8), bin('Jane Doe'), Uint8Array.of(0));
+  const gif = cat(gifHead, loop, Uint8Array.of(8), bin('Jane Doe'), Uint8Array.of(0), odd, image, Uint8Array.of(0x3b));
+  assert((await EE.scan(gif)).items.length === 2, 'both odd GIF blocks are reported');
+  const rg = await run(gif);
+  assert(rg.verdict.level === 'clear' && Buffer.compare(rg.stripped.bytes, cat(gifHead, loop, Uint8Array.of(0), image, Uint8Array.of(0x3b))) === 0, 'the GIF keeps its loop and picture only: ' + rg.verdict.level);
+
+  const seg = (marker, body) => cat(Uint8Array.of(0xff, marker, (body.length + 2) >> 8, (body.length + 2) & 255), body);
+  const adobe = cat(bin('Adobe'), Uint8Array.of(0, 100, 0, 0, 0, 0, 1));
+  const clean = (await EE.stripLossless(exifJpeg)).bytes;
+  const jpg = cat(clean.subarray(0, 2), seg(0xee, cat(adobe, bin('Jane Doe'))), seg(0xf0, bin('Jane Doe')), clean.subarray(2));
+  assert((await EE.scan(jpg)).items.length === 2, 'both odd JPEG segments are reported');
+  const rj = await run(jpg);
+  assert(rj.verdict.level === 'clear' && Buffer.compare(rj.stripped.bytes, cat(clean.subarray(0, 2), seg(0xee, adobe), clean.subarray(2))) === 0, 'the JPEG keeps a plain Adobe marker: ' + rj.verdict.level);
+
+  const chunk = (type, data) => { const h = new Uint8Array(8); h.set(bin(type), 0); new DataView(h.buffer).setUint32(4, data.length, true); return cat(h, data, new Uint8Array(data.length & 1)); };
+  const riff = (...c) => { const body = cat(bin('WEBP'), ...c); const h = cat(bin('RIFF'), new Uint8Array(4)); new DataView(h.buffer).setUint32(4, body.length, true); return cat(h, body); };
+  const frame = (...c) => chunk('ANMF', cat(new Uint8Array(16), ...c));
+  const pic = chunk('VP8 ', new Uint8Array(10));
+  const rw = await run(riff(chunk('VP8X', Uint8Array.of(2, 0, 0, 0, 0, 0, 0, 0, 0, 0)), frame(pic, chunk('NOTE', bin('Jane Doe')))));
+  assert(rw.verdict.level === 'clear' && !holds(rw.stripped.bytes, 'Jane Doe') && holds(rw.stripped.bytes, 'VP8 '), 'a chunk inside a WebP frame is removed: ' + rw.verdict.level);
+
+  const frames = (await EE.stripLossless(read('sample.mp3'))).bytes;
+  const body = bin('TPE1\x00\x00\x00\x09\x00\x00\x03Jane Doe');
+  const size = Uint8Array.of(0, 0, 0, body.length);
+  const tail = cat(bin('ID3'), Uint8Array.of(4, 0, 0x10), size, body, bin('3DI'), Uint8Array.of(4, 0, 0x10), size);
+  const v1 = cat(bin('TAG'), new Uint8Array(125));
+  const mp3 = cat(frames, tail, v1);
+  assert((await EE.scan(cat(frames, tail))).items.some((i) => i.source === 'ID3v2 footer'), 'an ID3 tag at the end is reported');
+  const rm = await run(mp3);
+  assert(rm.verdict.level === 'clear' && Buffer.compare(rm.stripped.bytes, frames) === 0, 'an ID3 tag at the end is removed: ' + rm.verdict.level);
+}
+
 { // The page is built from all three sources, not only the engine.
   const shell = readFileSync(join(root, 'src/shell.html'), 'utf8');
   const ui = readFileSync(join(root, 'src/ui.js'), 'utf8');

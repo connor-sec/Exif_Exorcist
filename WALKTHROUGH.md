@@ -21,7 +21,7 @@ Exif Exorcist is a single, offline HTML file. Build it with `node scripts/build_
 
 ## Step 1 — Drop the files
 
-Open the built `Exif-Exorcist-v1.0.html` (see the repository README for the build command). The drop area is a button: click it, or press Enter or Space while it is focused, and choose files. You can also drag several files onto it.
+Open the built `Exif-Exorcist-v1.0.html` (see the repository README for the build command). The drop area is a button: click it, or press Enter or Space while it is focused, and choose files. You can also drag several files onto the page.
 
 A PNG named `photo.jpg` is still a PNG. The badge on the card is the type from the magic bytes.
 
@@ -44,7 +44,7 @@ Click **Strip and re-scan**. Each card then shows:
 
 * **No metadata detected** — the new scan found nothing, and the format is fully supported.
 * **Metadata remains** — the new scan still found fields. The file is not clean. Do not download it and treat it as stripped.
-* **Not certified** — the new scan found nothing this tool knows how to name, and the format is best effort (HEIC, MP4, MOV, M4A).
+* **Not certified** — the new scan found nothing this tool knows how to name, and either the format is best effort (HEIC, MP4, MOV, M4A) or part of the file could not be checked. The notes name the part.
 * **Not stripped** — the file was not modified. BigTIFF, encrypted PDF, and a canvas decode the browser cannot do all end here.
 
 The notes under the banner say what was removed. ICC profiles are removed on purpose, so colors may shift. The Adobe JPEG color marker is kept.

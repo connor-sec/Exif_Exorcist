@@ -77,9 +77,19 @@
       drop.classList.remove('hot');
     });
   });
-  drop.addEventListener('drop', function (ev) {
+  drop.addEventListener('drop', receiveDrop);
+  function receiveDrop(ev) {
+    if (!ev.dataTransfer) return;
     if (canWalkItems(ev.dataTransfer && ev.dataTransfer.items)) readDropItems(ev.dataTransfer.items);
     else takeFiles(ev.dataTransfer.files);
+  }
+  /* A file dropped next to the box would make the browser open it and lose
+     the list. Take it as if it had landed in the box. */
+  window.addEventListener('dragover', function (ev) { ev.preventDefault(); });
+  window.addEventListener('drop', function (ev) {
+    if (ev.defaultPrevented) return;
+    ev.preventDefault();
+    receiveDrop(ev);
   });
   folderBtn.addEventListener('click', function () { folderInput.click(); });
   folderInput.addEventListener('change', function () {
