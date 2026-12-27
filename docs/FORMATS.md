@@ -1,0 +1,41 @@
+# Supported formats
+
+What [Exif Exorcist](../README.md) does to each kind of file. The type is taken from the bytes, not the file name.
+
+"Full" formats can end as "No metadata detected" when the second scan finds nothing. "Best effort" formats never get that result.
+
+| Format | How it is recognized | What lossless mode does | Level |
+| --- | --- | --- | --- |
+| JPEG | `FF D8 FF` | Removes APP segments (keeps the 12-byte Adobe APP14 color marker), COM comments, and segments no decoder needs. Embedded EXIF, XMP, IPTC, ICC, and MPF go with the segment. | Full |
+| PNG | PNG signature | Removes text, time, EXIF, ICC, and other chunks that are not needed to draw the image. `tRNS` and the color-rendering chunks that are not profiles stay. | Full |
+| WebP | `RIFF` / `WEBP` | Removes EXIF, XMP, and ICCP chunks and clears those flags in `VP8X`. Removes chunks inside an animation frame that are not picture data. | Full |
+| GIF | `GIF87a` / `GIF89a` | Removes comment, plain text, application, and unrecognized extensions. Netscape and animation extensions stay, so a multi-frame GIF still animates. | Full |
+| TIFF | `II*` or `MM*` | Rebuilds a baseline TIFF with image tags only (strips or tiles, photometric interpretation, orientation, resolution). EXIF, GPS, XMP, IPTC, and ICC are not copied. Comment and application segments inside JPEGTables are removed. BigTIFF is refused and left untouched, and so is a file whose directory is cut off by the end of the file. | Full for baseline TIFF |
+| HEIC / HEIF, AVIF | `ftyp` brand `heic`, `heix`, `hevc`, `hevx`, `mif1`, `msf1`, `avif`, and the related brands | Removes the EXIF and XMP items from the item tables (item list, locations, references, property links) and overwrites their data with zeros. The space the entries took becomes a free box, so the tables keep their size and no stored offset moves. Clears item names, description and alt-text properties, and XMP `uuid` boxes. The color profile is kept. An item of a type this tool does not know, or metadata stored in a way it does not rewrite, keeps the file from being called clear. | Full for stills. Image sequences are best effort |
+| SVG | Text that starts like XML with an `svg` element near the top | Removes the `metadata` element, Inkscape and Sodipodi attributes (file name, export path), and comments. `title` and `desc` are part of the drawing and stay. A picture stored inside the SVG as text is not checked, and such a file is not called clear. | Full |
+| PDF | `%PDF` | Rewrites unencrypted files it can parse, including cross-reference streams and object streams. Writes a new header, so text in the comment lines at the top of the file is not copied. Clears the Info dictionary, drops XMP metadata streams, and strips EXIF from embedded JPEG images, also when a second filter wraps them, and text boxes from JPEG 2000. Leaves out objects the document no longer uses, such as an older Info dictionary. Removes digital signatures, which any rewrite breaks and which name the signer. Clears the author, dates, and id on comment and markup annotations, and removes PieceInfo and page last-modified times. File attachments are left in place and reported. Encrypted PDFs are refused. | Full when the parser accepts the file |
+| DOCX, XLSX, PPTX, and their template, slide show, and macro-enabled kinds | ZIP package plus `[Content_Types].xml` | Removes `docProps` (including the thumbnail), property parts kept elsewhere in the package, digital signatures, and printer settings. Clears `author` attributes, revision dates and save ids, the attached template, and the mail merge source. Removes the document id Word and Excel store, and the PowerPoint change log (`changesInfos`, `revisionInfo`), which names each editor. Only attributes on tags are changed: a sentence in the document such as `userName="admin"` is left as written. Runs the image stripper on embedded media and removes editor data from SVG pictures. Macros, embedded OLE objects, tracked changes, data connections, links to local files, and custom XML parts are left in place and reported. | Full |
+| ODT, ODS, ODP | ZIP package plus the ODF `mimetype` entry | Replaces `meta.xml` with an empty `office:meta`, also inside embedded objects. Removes digital signatures. Clears comment and change-tracking authors, resets their dates, and clears the printer and data source names in `settings.xml`. Tracked changes are left in place and reported. The mimetype entry stays first and uncompressed. | Full |
+| MP3 | `ID3` or a valid MPEG frame sync | Removes ID3v2 (at the start or the end), ID3v1, Lyrics3, and an APEv2 tag at the end. A file with an ID3 tag in front of something that is not MPEG audio (FLAC or AAC, for example) is refused. | Full |
+| FLAC | `fLaC`, also behind an ID3 tag | Removes tags, pictures, application blocks, cue sheets, padding, and ID3 tags in front of or after the stream. Stream information and the seek table stay. | Full |
+| Ogg Vorbis, Opus | `OggS` | Replaces the tag packet of each stream with an empty one (no tags, no encoder name), lays the header pages out again, and renumbers and re-checksums every page. A file with a stream that is not Vorbis or Opus audio is refused. | Full |
+| WAV | `RIFF` / `WAVE` | Keeps the format, sample data, sample count, cue, loop, and peak chunks. Removes everything else: INFO lists, the broadcast extension, iXML and XMP, ID3. | Full |
+| DOC, XLS, PPT | OLE compound file with a Word, Excel, or PowerPoint stream | Overwrites the two property streams with an empty property set of the same size, so no sector moves. Blanks the user name Excel and PowerPoint store, and in Word the document dates, comment author names, and the list of people who last saved the file with the paths they saved to. Names in tracked changes, the template path, and embedded objects are not touched. | Best effort |
+| MP4, MOV, M4A | `ftyp`, or a QuickTime `moov` / `mdat` / `wide` atom | Removes `udta`, iTunes `meta`, and XMP (`uuid` and `XMP_`). Removes timed metadata tracks (the tracks a camera, phone, or drone writes GPS and motion into) and overwrites their samples with zeros. Zeros creation and modification times in `mvhd`, `tkhd`, and `mdhd`. Rewrites `stco` / `co64` after the file shrinks. Subtitle and text tracks are left in place and reported. | Best effort |
+
+BigTIFF, XLSB, encrypted PDF, ZIP64, OLE files that are not Word, Excel, or PowerPoint documents, and ZIP files that are not Office or ODF packages are recognized only so they can be refused. They are not modified, and they are not reported as clear.
+
+## Limits for particular formats
+
+The limits that apply to every file are in the [README](../README.md#limitations).
+
+* Best-effort output is not a certification. In a fragmented MP4, or one whose sample tables this tool cannot follow, a timed metadata track is taken off the track list but its recorded data stays in the file. The notes say when that happened.
+* A subtitle or text track in a video is content, so it stays. Some drones and dash cameras write GPS into one. The scan reports the track, and a file that has one is reported as still carrying metadata.
+* Old Office files (`.doc`, `.xls`, `.ppt`) are best effort. Save the file in the newer format and strip that when you need a full clean.
+* Codec and handler strings inside an MP4 sample description are part of the media structure and are not scrubbed.
+* A rewritten Office or ODF file is compressed again when the browser provides `CompressionStream`, so it stays close to the size it was. Without it the parts are written uncompressed and the file is larger. It opens the same either way.
+* A part inside an Office or ODF file that this tool cannot look into, such as an EMF or WMF picture, keeps the file from being called clear. The notes name it.
+* A "digitally signed by" block printed on a PDF page is page content. The signature goes, the printed text stays.
+* The encoder name that LAME and similar tools write inside the first MP3 frame is not removed.
+* PDF layer (optional content) creator names and form field values are not examined.
+* A Word document that talks about GPS in its own paragraph still contains that sentence. If the text contains a marker such as `GPSLatitude`, the re-scan says metadata remains.
