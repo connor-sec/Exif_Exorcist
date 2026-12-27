@@ -1,6 +1,7 @@
 # Built single-file pages. scripts/build_html.mjs writes these.
 # CI builds one to test, and the release workflow builds the tag's file.
 Exif-Exorcist-v*.html
+Exif-Exorcist-v*.html.sha256
 
 # macOS / Windows
 .DS_Store

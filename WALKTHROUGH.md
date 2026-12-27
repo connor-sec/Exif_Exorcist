@@ -40,11 +40,13 @@ That list is the “before” half of the report.
 
 Leave **Lossless** selected. That mode removes the container that holds the metadata: a JPEG APP segment, a PNG chunk, a TIFF tag, a PDF Info dictionary, an Office `docProps` part, an ID3 tag, a QuickTime `udta` box. The compressed image or audio stays encoded as it was.
 
-Click **Strip and re-scan**. Each card then shows:
+Before you strip, look at **Options**. They are all off. Turn on **Keep the orientation flag** if portrait photos should stay upright, and the Office options if tracked changes, comments, or custom XML parts should come out of a document. The README says what each one does.
+
+Click **Strip and re-scan**. A progress bar shows how far the run is, and **Cancel** stops it. Files that were already stripped keep their result. Each card then shows:
 
 * **No metadata detected** — the new scan found nothing, and the format is fully supported.
 * **Metadata remains** — the new scan still found fields. The file is not clean. Do not download it and treat it as stripped.
-* **Not certified** — the new scan found nothing this tool knows how to name, and either the format is best effort (HEIC, MP4, MOV, M4A) or part of the file could not be checked. The notes name the part.
+* **Not certified** — the new scan found nothing this tool knows how to name, and either the format is best effort (MP4, MOV, M4A, and the old `.doc`, `.xls`, `.ppt`) or part of the file could not be checked. The notes name the part.
 * **Not stripped** — the file was not modified. BigTIFF, encrypted PDF, and a canvas decode the browser cannot do all end here.
 
 The notes under the banner say what was removed. ICC profiles are removed on purpose, so colors may shift. The Adobe JPEG color marker is kept.
@@ -63,7 +65,9 @@ Select it only when that trade is acceptable. Images that the browser cannot dec
 
 ## Step 6 — A best-effort file
 
-A HEIC, MP4, MOV, or M4A card can come back with an empty re-scan and still say **Not certified**. The page will not upgrade that to “no metadata detected.” Timed metadata stored as media samples, and HEIF item layouts this version does not parse, can still be in the file. Open it in ExifTool before you decide it is done.
+An MP4, MOV, or M4A card, or an old `.doc`, `.xls`, or `.ppt`, can come back with an empty re-scan and still say **Not certified**. The page will not upgrade that to “no metadata detected.” A video's timed metadata track is removed when the page can follow the file's sample tables, and the notes say when it could not. Old Office files keep names in places this version does not rewrite. Open the output in ExifTool before you decide it is done.
+
+A video with a subtitle track comes back as **Metadata remains**. Subtitles are content, so the track stays, but some drones and dash cameras write GPS into one. Look at the track before you share the file.
 
 ---
 
@@ -75,6 +79,10 @@ A HEIC, MP4, MOV, or M4A card can come back with an empty re-scan and still say 
 | Keep the original encoding | Lossless, then Strip and re-scan | A verdict from the second scan |
 | Rebuild an image from pixels | Canvas re-encode | The quality warning, then a PNG |
 | Take the files with you | Download, or Download zip | Only outputs the page actually produced |
+| Keep portrait photos upright | Keep the orientation flag | One Orientation row left after the re-scan |
+| Clean up a document | Accept tracked changes, Remove comments | A note that says what was done on request |
+| Examine files without changing them | Download scan report | A zip with the values found, as JSON and CSV |
+| Stop a long run | Cancel | Files already stripped keep their result |
 
 ---
 

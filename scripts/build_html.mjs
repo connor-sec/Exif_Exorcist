@@ -4,8 +4,9 @@ import { fileURLToPath } from 'url';
 
 // Source files carry the v1.0 / 1.0.0 template. A release tag replaces those
 // markers so the badge, title, and engine VERSION match the file name.
-// engine-raster.js is concatenated first: engine-containers.js reads the
-// helpers it publishes on __exifExorcistParts.
+// engine-raster.js is concatenated first, then engine-formats.js, then
+// engine-containers.js: each reads the helpers the ones before it publish on
+// __exifExorcistParts.
 const TEMPLATE_TAG = 'v1.0';
 const TEMPLATE_SEMVER = '1.0.0';
 
@@ -27,7 +28,7 @@ if (!/^Exif-Exorcist-v[0-9]+\.[0-9]+(\.[0-9]+)?\.html$/.test(asset) || asset.inc
 }
 
 const shell = readFileSync(join(root, 'src/shell.html'), 'utf8');
-const engine = readFileSync(join(root, 'src/engine-raster.js'), 'utf8') + '\n' + readFileSync(join(root, 'src/engine-containers.js'), 'utf8') + '\n';
+const engine = readFileSync(join(root, 'src/engine-raster.js'), 'utf8') + '\n' + readFileSync(join(root, 'src/engine-formats.js'), 'utf8') + '\n' + readFileSync(join(root, 'src/engine-containers.js'), 'utf8') + '\n';
 const ui = readFileSync(join(root, 'src/ui.js'), 'utf8');
 if (engine.includes('</script>') || ui.includes('</script>')) {
   throw new Error('Inline script would close the HTML script element.');
@@ -52,6 +53,7 @@ const stamps = [
   ['<summary>Supported formats in ' + TEMPLATE_TAG + '</summary>', '<summary>Supported formats in ' + tag + '</summary>', 'formats summary'],
   ['Exif Exorcist ' + TEMPLATE_TAG + '. Maintained by', 'Exif Exorcist ' + tag + '. Maintained by', 'footer version'],
   ['Exif Exorcist ' + TEMPLATE_TAG + ' — offline metadata stripper', 'Exif Exorcist ' + tag + ' — offline metadata stripper', 'raster banner'],
+  ['Exif Exorcist ' + TEMPLATE_TAG + ' — audio containers and legacy Office files.', 'Exif Exorcist ' + tag + ' — audio containers and legacy Office files.', 'formats banner'],
   ['Exif Exorcist ' + TEMPLATE_TAG + ' — containers, PDF, clean pack, and the public API.', 'Exif Exorcist ' + tag + ' — containers, PDF, clean pack, and the public API.', 'containers banner']
 ];
 for (const [from, to, label] of stamps) html = replaceOnce(html, from, to, label);

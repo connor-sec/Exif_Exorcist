@@ -10,7 +10,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const htmlPath = join(root, 'Exif-Exorcist-v1.0.html');
 const html = readFileSync(htmlPath, 'utf8');
 const engine = html.split('/* EXIF_EXORCIST_ENGINE_START */')[1].split('/* EXIF_EXORCIST_ENGINE_END */')[0];
-const src = readFileSync(join(root, 'src/engine-raster.js'), 'utf8') + '\n' + readFileSync(join(root, 'src/engine-containers.js'), 'utf8') + '\n';
+const src = readFileSync(join(root, 'src/engine-raster.js'), 'utf8') + '\n' + readFileSync(join(root, 'src/engine-formats.js'), 'utf8') + '\n' + readFileSync(join(root, 'src/engine-containers.js'), 'utf8') + '\n';
 if (engine.trim() !== src.trim()) {
   throw new Error('Exif-Exorcist-v1.0.html engine does not match src/. Run node scripts/build_html.mjs.');
 }
@@ -35,6 +35,8 @@ assert(html.includes('Canvas re-encode'), 'canvas warning is in the page');
 assert(html.includes('quality can drop'), 'quality-loss warning is explicit');
 assert(html.includes('id="clean-pack"'), 'clean pack download is on the page');
 assert(html.includes('id="pick-folder"'), 'folder picker is on the page');
+assert(html.includes("worker-src blob:") && html.includes('<script id="engine">'), 'the page can start its own engine as a background worker, and nothing else');
+for (const id of ['cancel', 'progress', 'scan-report', 'opt-orientation', 'opt-changes', 'opt-comments', 'opt-customxml']) assert(html.includes('id="' + id + '"'), 'the page has the ' + id + ' control');
 assert(html.includes('webkitdirectory'), 'folder input can select a directory');
 assert(html.includes('Neutral filenames'), 'neutral filename control is on the page');
 assert(html.includes('not the values that were stored'), 'the page says the manifest omits metadata values');
@@ -72,8 +74,9 @@ async function stripTo(name) {
   return { input, before, stripped, after, verdict, outPath };
 }
 
-const full = ['sample.jpg', 'sample.png', 'sample.webp', 'sample.gif', 'sample.tif', 'sample.pdf', 'objectstreams.pdf', 'incremental.pdf', 'sample.docx', 'sample.xlsx', 'sample.pptx', 'sample.odt', 'sample.ods', 'sample.odp', 'sample.mp3'];
-const best = ['sample.heic', 'sample.mp4', 'sample.mov', 'sample.m4a'];
+const full = ['sample.jpg', 'sample.png', 'sample.webp', 'sample.gif', 'sample.tif', 'sample.pdf', 'objectstreams.pdf', 'incremental.pdf', 'sample.docx', 'sample.xlsx', 'sample.pptx', 'sample.odt', 'sample.ods', 'sample.odp', 'sample.mp3',
+  'sample.heic', 'sample.avif', 'sample.flac', 'sample.ogg', 'longtag.ogg', 'sample.opus', 'sample.wav', 'sample.svg'];
+const best = ['sample.mp4', 'sample.mov', 'sample.m4a', 'sample.doc', 'sample.xls', 'sample.ppt'];
 
 for (const name of full.concat(best)) {
   const result = await stripTo(name);
@@ -1103,10 +1106,13 @@ const exifJpeg = read('sample.jpg');
 { // An ID3 tag in front of something that is not MPEG audio.
   const body = bin('TPE1\x00\x00\x00\x09\x00\x00\x00Jane Doe');
   const tag = cat(bin('ID3'), Uint8Array.of(3, 0, 0, 0, 0, 0, body.length), body);
-  const vorbis = bin('ARTIST=Jane Doe');
-  const flac = cat(bin('fLaC'), Uint8Array.of(0x84, 0, 0, vorbis.length), vorbis, new Uint8Array(4096).map((_, i) => (i * 37) & 255));
-  const r = await run(cat(tag, flac));
-  assert(!r.stripped.ok && r.verdict.level === 'failed' && /not MPEG audio/.test(r.stripped.reason), 'an ID3 tag in front of FLAC is refused, not called clear: ' + r.verdict.level);
+  const other = cat(bin('ADIF'), bin('ARTIST=Jane Doe'), new Uint8Array(4096).map((_, i) => (i * 37) & 255));
+  const r = await run(cat(tag, other));
+  assert(!r.stripped.ok && r.verdict.level === 'failed' && /not MPEG audio/.test(r.stripped.reason), 'an ID3 tag in front of something that is not MPEG audio is refused, not called clear: ' + r.verdict.level);
+  const tagged = cat(tag, read('sample.flac'));
+  assert((await EE.detect(tagged)).format === 'flac', 'an ID3 tag in front of FLAC is recognized as FLAC');
+  const rt = await run(tagged);
+  assert(rt.verdict.level === 'clear' && !holds(rt.stripped.bytes, 'Jane Doe') && str(rt.stripped.bytes.subarray(0, 4)) === 'fLaC', 'FLAC behind an ID3 tag loses both sets of tags: ' + rt.verdict.level);
   const frames = (await EE.stripLossless(read('sample.mp3'))).bytes;
   const real = await run(cat(tag, new Uint8Array(300), frames));
   assert(real.verdict.level === 'clear' && real.stripped.bytes.length === frames.length + 300, 'MPEG audio after a tag and some padding is still stripped: ' + real.verdict.level);
@@ -1119,10 +1125,244 @@ const exifJpeg = read('sample.jpg');
   assert(names.length === 2 && names[0] !== names[1], 'clean pack names that differ only in case are kept apart: ' + names.join(', '));
 }
 
+/* ------------------------------------------------------------------ new formats and options */
+
+function tool(cmd, args) {
+  return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+}
+function audioMd5(path) { return tool('ffmpeg', ['-v', 'error', '-i', path, '-map', '0:a', '-f', 'md5', '-']).trim(); }
+function saved(name, bytes) { const path = join(work, name); writeFileSync(path, bytes); return path; }
+const wide = (s) => Uint8Array.from(Buffer.from(s, 'utf16le'));
+
+{ // HEIC and AVIF: the metadata items leave the item tables, and nothing moves.
+  for (const name of ['sample.heic', 'sample.avif']) {
+    const input = read(name);
+    const r = await run(input);
+    assert(r.stripped.support === 'full' && r.stripped.bytes.length === input.length, name + ' keeps its length so stored offsets stay true');
+    assert(!holds(r.stripped.bytes, 'Exif') && !holds(r.stripped.bytes, 'Jane Doe') && !holds(r.stripped.bytes, 'SecretCam'), name + ' has no Exif item entry or values left');
+    assert(holds(r.stripped.bytes, 'free') && holds(r.stripped.bytes, 'pitm'), name + ' keeps its other tables, with a free box where the entries were');
+    assert(r.after.items.length === 0, name + ' re-scan lists nothing: ' + JSON.stringify(r.after.items.map((i) => i.tag)));
+  }
+  const odd = read('sample.heic').slice();
+  odd.set(bin('zzzz'), str(odd).indexOf('hvc1'));
+  const ro = await run(odd);
+  assert(ro.stripped.ok && ro.verdict.level === 'residual', 'a HEIC item of an unknown type keeps the file from being called clear: ' + ro.verdict.level);
+  const seq = cat(read('sample.heic'), box('moov', box('mvhd', new Uint8Array(100))));
+  const rs = await run(seq);
+  assert(rs.stripped.support === 'best-effort' && rs.verdict.level === 'unverified', 'a HEIC image sequence is best effort: ' + rs.verdict.level);
+}
+
+{ // Keep the orientation flag, and only that.
+  const im = (kind) => join(work, 'turned.' + kind);
+  execFileSync('python3', ['-c', 'import sys, piexif\nfrom PIL import Image\nex = piexif.dump({"0th": {piexif.ImageIFD.Orientation: 6, piexif.ImageIFD.Artist: b"Jane Doe"}})\nim = Image.new("RGB", (32, 24), (18, 64, 96))\nim.save(sys.argv[1], exif=ex); im.save(sys.argv[2], exif=ex); im.save(sys.argv[3], exif=ex); im.save(sys.argv[4], exif=ex, lossless=True)', im('jpg'), im('png'), im('webp'), join(work, 'turned-lossless.webp')]);
+  for (const name of ['turned.jpg', 'turned.png', 'turned.webp', 'turned-lossless.webp']) {
+    const kept = await EE.stripLossless(read(name), { keepOrientation: true });
+    const after = await EE.scan(kept.bytes);
+    const tags = exif(saved('kept-' + name, kept.bytes));
+    const meta = Object.keys(tags).filter((k) => /^(IFD0|ExifIFD|GPS|XMP)/.test(k));
+    assert(EE.judge(kept, after).level === 'clear' && meta.length === 1 && /Rotate 90/.test(tags['IFD0:Orientation']), name + ' keeps the orientation flag and nothing else: ' + JSON.stringify(meta));
+    assert(after.items.length === 1 && after.items[0].structural, name + ' re-scan shows the kept flag as the only row');
+    execFileSync('python3', ['-c', 'from PIL import Image; Image.open(' + JSON.stringify(join(work, 'kept-' + name)) + ').load()']);
+    const plain = await EE.stripLossless(read(name));
+    assert(!Object.keys(exif(saved('plain-' + name, plain.bytes))).some((k) => /^(IFD0|ExifIFD)/.test(k)) && plain.notes.some((n) => /sideways/.test(n)), name + ' loses the flag unless it is asked for, and says so');
+  }
+  const fake = cat(Uint8Array.of(0xff, 0xd8, 0xff, 0xe1, 0, 34), bin('Exif\x00\x00'), Uint8Array.of(0x49, 0x49, 0x2a, 0, 8, 0, 0, 0, 1, 0, 0x0e, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0), Uint8Array.of(0xff, 0xd9));
+  assert((await EE.scan(fake)).items.some((i) => !i.structural), 'an EXIF block that is not exactly the orientation flag is still reported');
+}
+
+{ // Video: a timed metadata track goes, and so does what it recorded.
+  for (const name of ['telemetry.mp4', 'telemetry-fast.mp4']) {
+    const input = read(name);
+    const before = await EE.scan(input);
+    assert(before.items.some((i) => i.tag === 'Timed metadata track'), name + ' timed metadata track is reported');
+    const r = await run(input);
+    const out = saved('out-' + name, r.stripped.bytes);
+    assert(r.verdict.level === 'unverified' && !holds(r.stripped.bytes, 'HOME-SECRET') && !holds(r.stripped.bytes, 'gpmd'), name + ' loses the track and its recorded data: ' + r.verdict.level);
+    assert(tool('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', out]).trim().split(/\s+/).sort().join(',') === 'audio,video', name + ' is left with its video and audio streams');
+    const frames = (p) => tool('ffmpeg', ['-v', 'error', '-i', p, '-map', '0:v', '-map', '0:a', '-f', 'md5', '-']).trim();
+    assert(frames(out) === frames(join(work, name)), name + ' picture and sound decode to the same data');
+  }
+  const sub = await run(read('subtitled.mp4'));
+  assert(sub.verdict.level === 'residual' && sub.after.items.some((i) => i.tag === 'Text track') && holds(sub.stripped.bytes, 'HOME-SECRET'), 'a subtitle track is left in place and reported: ' + sub.verdict.level);
+}
+
+{ // Audio: the tags go and the sound is the same.
+  for (const name of ['sample.flac', 'sample.ogg', 'longtag.ogg', 'sample.opus', 'sample.wav']) {
+    const out = join(work, 'out-' + name);
+    assert(audioMd5(out) === audioMd5(join(work, name)), name + ' decodes to the same audio after stripping');
+    assert(tool('ffmpeg', ['-v', 'warning', '-i', out, '-f', 'null', '-']).trim() === '', name + ' output plays without a warning');
+    assert(!holds(read('out-' + name), 'Jane Doe') && !holds(read('out-' + name), 'Lavf'), name + ' has no tag text or encoder name left');
+  }
+  assert(read('out-longtag.ogg').length < read('longtag.ogg').length / 4, 'a tag packet spread over many Ogg pages is replaced');
+  assert((await EE.detect(read('sample.opus'))).format === 'opus' && EE.extensionFor('opus') === '.opus', 'Opus keeps its own extension');
+  const video = cat(Uint8Array.of(0x4f, 0x67, 0x67, 0x53, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 7), bin('\x80theora'));
+  const rv = await EE.stripLossless(video);
+  assert(!rv.ok && /not Vorbis or Opus/.test(rv.reason), 'an Ogg stream that is not Vorbis or Opus is refused: ' + (rv.reason || 'ok'));
+  const wav = read('sample.wav');
+  const junk = cat(wav, bin('TRAILER-SECRET'));
+  const rw = await run(junk);
+  assert(rw.verdict.level === 'clear' && !holds(rw.stripped.bytes, 'TRAILER-SECRET'), 'data after the WAV container is removed');
+}
+
+{ // Old Office files: property streams, the stored user name, and Word's own lists.
+  const doc = read('sample.doc');
+  const before = await EE.scan(doc);
+  for (const tag of ['Author', 'Company', 'Comment author', 'Last saved by', 'Document dates']) assert(before.items.some((i) => i.tag === tag), 'old Word ' + tag + ' is reported');
+  const out = read('out-sample.doc');
+  assert(out.length === doc.length, 'an old Word file keeps its length, so no sector moves');
+  for (const text of ['Jane Doe', 'Acme Secret Corp', 'Secret Title']) assert(!holds(out, text), 'old Word property ' + text + ' is gone');
+  for (const text of ['Jane Doe', 'Bob Reviewer', 'jane.doe', 'plan.doc']) assert(!str(out).includes(str(wide(text))), 'old Word 16-bit text ' + text + ' is gone');
+  const tags = exif(join(work, 'out-sample.doc'));
+  assert(!/[A-Za-z]/.test(String(tags['MS-DOC:LastSavedBy'] || '') + String(tags['MS-DOC:CommentBy'] || '')) && !tags['FlashPix:Author'], 'ExifTool reads no author, saved-by name, or comment author from the stripped file');
+  assert(!holds(read('out-sample.xls'), 'Jane Doe') && holds(read('out-sample.xls'), '\x5c\x00\x70\x00\x08\x00\x00        '), 'the Excel user name is blanked at its own length');
+  assert(!holds(read('out-sample.ppt'), 'Jane Doe') && !str(read('out-sample.ppt')).includes(str(wide('Jane Doe'))), 'the PowerPoint user name is blanked in both of its forms');
+  const other = await EE.stripLossless(read('other.ole'));
+  assert(!other.ok && /not a Word, Excel, or PowerPoint/.test(other.reason), 'an OLE file that is not an Office document is refused');
+}
+
+{ // SVG.
+  const out = new TextDecoder().decode(read('out-sample.svg'));
+  assert(!/Jane|jane|sodipodi:docname|export-filename|<metadata/.test(out) && out.includes('<rect'), 'SVG metadata, editor attributes, and comments go, and the drawing stays');
+  const titled = await run(enc.encode('<svg xmlns="http://www.w3.org/2000/svg"><!-- by Jane Doe --><title>Floor plan</title><rect width="1" height="1"/></svg>'));
+  assert(titled.verdict.level === 'clear' && holds(titled.stripped.bytes, '<title>Floor plan</title>') && !holds(titled.stripped.bytes, 'Jane Doe') && titled.stripped.notes.some((n) => /Title and description/.test(n)), 'an SVG title is part of the drawing: it is kept, and the notes say so');
+  const inner = enc.encode('<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/png;base64,AAAA"/></svg>');
+  const ri = await run(inner);
+  assert(ri.stripped.ok && ri.verdict.level === 'unverified', 'an SVG with a picture stored inside it is not certified: ' + ri.verdict.level);
+}
+
+{ // Office clean-up on request: tracked changes, comments, custom XML.
+  const W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="' + REL_NS + '"';
+  const A = (n) => 'w:id="' + n + '" w:author="Jane Doe" w:date="2026-01-02T03:04:05Z"';
+  const row = (text, mark) => '<w:tr>' + (mark ? '<w:trPr><w:' + mark + ' ' + A(9) + '/></w:trPr>' : '') + '<w:tc><w:p><w:r><w:t>' + text + '</w:t></w:r></w:p></w:tc></w:tr>';
+  const doc = '<w:document ' + W + '><w:body><w:p><w:commentRangeStart w:id="0"/><w:r><w:t>KEPT</w:t></w:r><w:commentRangeEnd w:id="0"/><w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:commentReference w:id="0"/></w:r>' +
+    '<w:ins ' + A(1) + '><w:r><w:t>INSERTED</w:t></w:r></w:ins><w:del ' + A(2) + '><w:r><w:delText>DELETED</w:delText></w:r></w:del>' +
+    '<w:moveFrom ' + A(3) + '><w:r><w:t>MOVEDAWAY</w:t></w:r></w:moveFrom><w:moveTo ' + A(4) + '><w:r><w:rPr><w:b/><w:rPrChange ' + A(5) + '><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr><w:t>MOVEDHERE</w:t></w:r></w:moveTo></w:p>' +
+    '<w:p><w:pPr><w:rPr><w:del ' + A(6) + '/></w:rPr></w:pPr><w:r><w:t>NEXT</w:t></w:r></w:p>' +
+    '<w:tbl>' + row('ROWKEPT') + row('ROWDELETED', 'del') + row('ROWINSERTED', 'ins') + '</w:tbl></w:body></w:document>';
+  const types = '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/notes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"/><Override PartName="/customXml/itemProps1.xml" ContentType="application/vnd.openxmlformats-officedocument.customXmlProperties+xml"/></Types>';
+  const rels = '<Relationships ' + PKG_RELS + '><Relationship Id="rId1" Type="' + REL_NS + '/comments" Target="notes.xml"/><Relationship Id="rId2" Type="' + REL_NS + '/customXml" Target="../customXml/item1.xml"/><Relationship Id="rId3" Type="' + REL_NS + '/styles" Target="styles.xml"/></Relationships>';
+  const docx = EE.writeZip([
+    { name: '[Content_Types].xml', data: enc.encode(types) },
+    { name: 'word/document.xml', data: enc.encode(doc) },
+    { name: 'word/_rels/document.xml.rels', data: enc.encode(rels) },
+    // Named by its relationship, not by the usual file name.
+    { name: 'word/notes.xml', data: enc.encode('<w:comments ' + W + '><w:comment w:id="0" w:author="Jane Doe"><w:p><w:r><w:t>SECRETNOTE</w:t></w:r></w:p></w:comment></w:comments>') },
+    { name: 'word/styles.xml', data: enc.encode('<w:styles ' + W + '/>') },
+    { name: 'customXml/item1.xml', data: enc.encode('<props><owner>LIBRARYOWNER</owner></props>') },
+    { name: 'customXml/itemProps1.xml', data: enc.encode('<ds:datastoreItem xmlns:ds="http://schemas.openxmlformats.org/officeDocument/2006/customXml"/>') },
+    { name: 'customXml/_rels/item1.xml.rels', data: enc.encode('<Relationships ' + PKG_RELS + '><Relationship Id="rId1" Type="' + REL_NS + '/customXmlProps" Target="itemProps1.xml"/></Relationships>') }
+  ]);
+  const plain = await run(docx);
+  const plainBody = zipText(plain.stripped.bytes, 'word/document.xml');
+  assert(plain.verdict.level === 'residual' && plainBody.includes('DELETED') && zipText(plain.stripped.bytes, 'word/notes.xml').includes('SECRETNOTE'), 'without the options, tracked changes and comments stay and are reported');
+  const all = await EE.stripLossless(docx, { acceptChanges: true, removeComments: true, removeCustomXml: true });
+  const after = await EE.scan(all.bytes);
+  const body = zipText(all.bytes, 'word/document.xml');
+  assert(EE.judge(all, after).level === 'clear', 'with the options the document comes out clear: ' + JSON.stringify(after.items.map((i) => i.tag)));
+  for (const text of ['KEPT', 'INSERTED', 'MOVEDHERE', 'NEXT', 'ROWKEPT', 'ROWINSERTED', '<w:b/>']) assert(body.includes(text), 'accepting changes keeps ' + text);
+  for (const text of ['DELETED', 'MOVEDAWAY', 'ROWDELETED', 'w:ins', 'w:del', 'w:moveTo', 'rPrChange', '<w:i/>', 'comment', 'Jane Doe']) assert(!body.includes(text), 'accepting changes and removing comments leaves no ' + text);
+  assert((body.match(/<w:tr>/g) || []).length === 2 && (body.match(/<\/w:tr>/g) || []).length === 2, 'only the deleted table row is removed');
+  const names = zipNames(all.bytes);
+  assert(!names.some((n) => /notes\.xml|customXml/.test(n)), 'the comment part and the custom XML parts are removed: ' + names.join(', '));
+  const outRels = zipText(all.bytes, 'word/_rels/document.xml.rels');
+  assert(!/notes\.xml|customXml/.test(outRels) && outRels.includes('styles.xml'), 'relationships to the removed parts are removed, and the others stay');
+  assert(!/notes\.xml|customXml/.test(zipText(all.bytes, '[Content_Types].xml')), 'the content types no longer list the removed parts');
+  assert(!/SECRETNOTE|LIBRARYOWNER/.test(flat(all.bytes)), 'nothing from the removed parts is left in the package');
+  const only = await EE.stripLossless(docx, { acceptChanges: true });
+  assert(zipNames(only.bytes).includes('word/notes.xml') && zipText(only.bytes, 'word/document.xml').includes('commentReference'), 'each option does only its own job');
+
+  // Excel: a note is a comment part plus a shape in a VML part.
+  const S = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="' + REL_NS + '"';
+  const vml = '<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:x="urn:schemas-microsoft-com:office:excel"><v:shape><x:ClientData ObjectType="Note"/></v:shape></xml>';
+  const xlsx = (shape) => EE.writeZip([
+    { name: '[Content_Types].xml', data: enc.encode(CT_WORD.replace(/wordprocessingml\.document/g, 'spreadsheetml.sheet').replace('/word/document.xml', '/xl/workbook.xml')) },
+    { name: 'xl/workbook.xml', data: enc.encode('<workbook ' + S + '/>') },
+    { name: 'xl/worksheets/sheet1.xml', data: enc.encode('<worksheet ' + S + '><sheetData/><legacyDrawing r:id="rId2"/></worksheet>') },
+    { name: 'xl/worksheets/_rels/sheet1.xml.rels', data: enc.encode('<Relationships ' + PKG_RELS + '><Relationship Id="rId1" Type="' + REL_NS + '/comments" Target="../comments/comment1.xml"/><Relationship Id="rId2" Type="' + REL_NS + '/vmlDrawing" Target="../drawings/vmlDrawing1.vml"/></Relationships>') },
+    { name: 'xl/comments/comment1.xml', data: enc.encode('<comments ' + S + '><authors><author>Jane Doe</author></authors><commentList><comment ref="A1" authorId="0"><text><t>SECRETNOTE</t></text></comment></commentList></comments>') },
+    { name: 'xl/drawings/vmlDrawing1.vml', data: enc.encode(shape) }
+  ]);
+  const rx = await EE.stripLossless(xlsx(vml), { removeComments: true });
+  assert(!zipNames(rx.bytes).some((n) => /comment|vml/.test(n)) && !zipText(rx.bytes, 'xl/worksheets/sheet1.xml').includes('legacyDrawing') && !/SECRETNOTE/.test(flat(rx.bytes)), 'Excel notes go with their shapes and the sheet no longer points at them');
+  const mixed = await EE.stripLossless(xlsx(vml.replace('</xml>', '<v:shape><x:ClientData ObjectType="Button"/></v:shape></xml>')), { removeComments: true });
+  assert(zipNames(mixed.bytes).includes('xl/drawings/vmlDrawing1.vml') && zipText(mixed.bytes, 'xl/worksheets/sheet1.xml').includes('legacyDrawing'), 'a VML part that also holds a form control is left in place');
+
+  // OpenDocument: thumbnail always, changes and comments on request.
+  const T = 'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/"';
+  const content = '<office:document-content ' + T + '><office:body><office:text><text:tracked-changes><text:changed-region text:id="c1"><text:deletion><office:change-info><dc:creator>Jane Doe</dc:creator><dc:date>2026-01-02T03:04:05</dc:date></office:change-info><text:p>ODFDELETED</text:p></text:deletion></text:changed-region></text:tracked-changes>' +
+    '<text:p>ODFKEPT<text:change text:change-id="c1"/><office:annotation office:name="n1"><dc:creator>Jane Doe</dc:creator><text:p>ODFNOTE</text:p></office:annotation>after<office:annotation-end office:name="n1"/></text:p></office:text></office:body></office:document-content>';
+  const manifest = '<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.text"/><manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/><manifest:file-entry manifest:full-path="Thumbnails/thumbnail.png" manifest:media-type="image/png"/></manifest:manifest>';
+  const odt = EE.writeZip([
+    { name: 'mimetype', data: bin('application/vnd.oasis.opendocument.text') },
+    { name: 'content.xml', data: enc.encode(content) },
+    { name: 'META-INF/manifest.xml', data: enc.encode(manifest) },
+    { name: 'Thumbnails/thumbnail.png', data: read('sample.png') }
+  ]);
+  assert((await EE.scan(odt)).items.some((i) => i.tag === 'Thumbnail'), 'the OpenDocument thumbnail is reported');
+  const od = await run(odt);
+  assert(!zipNames(od.stripped.bytes).some((n) => /Thumbnails/.test(n)) && !zipText(od.stripped.bytes, 'META-INF/manifest.xml').includes('Thumbnails') && zipText(od.stripped.bytes, 'META-INF/manifest.xml').includes('content.xml'), 'the OpenDocument thumbnail and its manifest entry are removed');
+  assert(od.verdict.level === 'residual' && zipText(od.stripped.bytes, 'content.xml').includes('ODFDELETED'), 'OpenDocument tracked changes stay unless asked');
+  const oa = await EE.stripLossless(odt, { acceptChanges: true, removeComments: true });
+  const oc = zipText(oa.bytes, 'content.xml');
+  assert(EE.judge(oa, await EE.scan(oa.bytes)).level === 'clear' && oc.includes('ODFKEPT') && oc.includes('after') && !/ODFDELETED|ODFNOTE|tracked-changes|text:change|annotation/.test(oc), 'OpenDocument changes are accepted and comments removed on request');
+}
+
+{ // Scan report: what was found, with values, and nothing stripped.
+  const report = await EE.scanReport([{ name: 'Client Folder/DCIM/sample.jpg', bytes: read('sample.jpg') }, { name: '=cmd.png', bytes: read('out-sample.png') }], { generatedAt: '2026-01-02T03:04:05Z' });
+  const first = report.report.files[0];
+  assert(first.filename === 'sample.jpg' && first.sha256 === createHash('sha256').update(read('sample.jpg')).digest('hex') && first.sizeBytes === read('sample.jpg').length, 'the scan report names the file without its folder, with its hash and size');
+  assert(first.gps && Math.abs(first.gps.latitude - 37.7749) < 0.001 && Math.abs(first.gps.longitude + 122.4194) < 0.001, 'the scan report gives the location as signed decimal degrees: ' + JSON.stringify(first.gps));
+  assert(first.items.some((i) => i.field === 'Artist' && i.value === 'Jane Doe') && first.items.some((i) => i.flag === 'serial'), 'the scan report lists values and flags');
+  assert(report.report.files[1].itemCount === 0 && report.report.generatedAt === '2026-01-02T03:04:05Z', 'a file with nothing in it is still listed');
+  assert(report.csv.includes('"Jane Doe"') && report.csv.includes('"\'=cmd.png"') && report.csv.charCodeAt(0) === 0xfeff, 'the scan report CSV carries the values and does not start a cell with a formula');
+  const names = zipNames(report.zip);
+  assert(names.join(',') === 'scan-report.json,scan-report.csv' && zipText(report.zip, 'scan-report.json') === report.json, 'the scan report zip holds the JSON and the CSV');
+}
+
+{ // PDF: a comment inside an object, and a damaged table that used to hang the scan.
+  const pdf = buildPdf([[1, '<< /Type /Catalog /Pages 3 0 R % edited by Jane Doe\n /Note (50% of the (nested) text stays) >>'], [2, '<< >>'], [3, '<< /Type /Pages /Kids [4 0 R] /Count 1 >>'], [4, '<< /Type /Page /Parent 3 0 R /MediaBox [0 0 100 100] /Resources << >> >>']]);
+  assert((await EE.scan(pdf)).items.some((i) => i.tag === 'Comment' && /Jane Doe/.test(i.value)), 'a comment inside a PDF object is reported');
+  const r = await run(pdf);
+  assert(r.verdict.level === 'clear' && !holds(r.stripped.bytes, 'Jane Doe') && holds(r.stripped.bytes, '(50% of the (nested) text stays)'), 'a comment inside a PDF object is removed and a percent sign inside a string is not: ' + r.verdict.level);
+  execFileSync('qpdf', ['--check', saved('comment-out.pdf', r.stripped.bytes)], { stdio: 'ignore' });
+  const broken = bin(str(read('sample.pdf')).replace(/xref\n0 /, 'xref\nx '));
+  const started = Date.now();
+  const rb = await run(broken);
+  assert(!rb.stripped.ok && Date.now() - started < 5000, 'a damaged cross-reference table is refused instead of looping forever');
+}
+
+{ // WebP: bytes after the ten the header chunk defines.
+  const chunk = (type, data) => { const h = new Uint8Array(8); h.set(bin(type), 0); new DataView(h.buffer).setUint32(4, data.length, true); return cat(h, data, new Uint8Array(data.length & 1)); };
+  const body = cat(bin('WEBP'), chunk('VP8X', cat(new Uint8Array(10), bin('Jane Doe'))), chunk('VP8 ', new Uint8Array(10)));
+  const webp = cat(bin('RIFF'), le32(body.length), body);
+  assert((await EE.scan(webp)).items.some((i) => i.tag === 'VP8X'), 'extra bytes in the WebP header chunk are reported');
+  const r = await run(webp);
+  assert(r.verdict.level === 'clear' && !holds(r.stripped.bytes, 'Jane Doe'), 'extra bytes in the WebP header chunk are removed: ' + r.verdict.level);
+}
+
+{ // Command line: the same engine, run on files.
+  const cli = join(root, 'scripts/exif-exorcist.mjs');
+  const outDir = join(work, 'cli-out');
+  const node = (args) => { try { return { status: 0, out: execFileSync(process.execPath, [cli, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }) }; } catch (e) { return { status: e.status, out: String(e.stdout) + String(e.stderr) }; } };
+  const scanOut = node(['scan', join(work, 'sample.jpg'), '--json']);
+  assert(scanOut.status === 0 && JSON.parse(scanOut.out).files[0].items.some((i) => i.value === 'Jane Doe'), 'the command line scan prints the report as JSON');
+  const good = node(['strip', join(work, 'sample.jpg'), join(work, 'sample.png'), '--out', outDir, '--require-clear']);
+  assert(good.status === 0 && /2 with no metadata detected/.test(good.out), 'the command line strips files and reports the count: ' + good.out);
+  assert(identifying(exif(join(outDir, 'sample-stripped.jpg'))).length === 0 && Buffer.compare(readFileSync(join(outDir, 'sample-stripped.jpg')), read('out-sample.jpg')) === 0, 'the command line output is the same file the page would give');
+  assert(Buffer.compare(readFileSync(join(work, 'sample.jpg')), read('sample.jpg')) === 0, 'the command line leaves the original as it was');
+  const again = node(['strip', join(work, 'sample.jpg'), '--out', outDir]);
+  assert(again.status === 1 && /already exists/.test(again.out), 'the command line does not replace an output unless told to');
+  const strict = node(['strip', join(work, 'sample.mp4'), '--out', outDir, '--require-clear']);
+  assert(strict.status === 2, 'the command line exits with 2 when a file is not clear and --require-clear is set: ' + strict.status);
+  const packed = node(['strip', join(work, 'sample.jpg'), '--out', join(work, 'cli-pack'), '--pack', '--prefix', 'site']);
+  assert(packed.status === 0 && execFileSync('unzip', ['-Z1', join(work, 'cli-pack', 'exif-exorcist-clean-pack.zip')], { encoding: 'utf8' }).includes('site-001.jpg'), 'the command line writes a clean pack');
+  assert(node(['strip', join(work, 'sample.jpg')]).status === 1 && node(['frobnicate', 'x']).status === 1, 'the command line refuses a run it cannot do');
+}
+
 { // The page is built from all three sources, not only the engine.
   const shell = readFileSync(join(root, 'src/shell.html'), 'utf8');
   const ui = readFileSync(join(root, 'src/ui.js'), 'utf8');
-  assert(html === shell.replace('@@ENGINE@@', () => src).replace('@@UI@@', () => ui), 'Exif-Exorcist-v1.0.html matches src/shell.html, src/engine-raster.js, src/engine-containers.js, and src/ui.js. Run node scripts/build_html.mjs.');
+  assert(html === shell.replace('@@ENGINE@@', () => src).replace('@@UI@@', () => ui), 'Exif-Exorcist-v1.0.html matches src/shell.html, src/engine-raster.js, src/engine-formats.js, src/engine-containers.js, and src/ui.js. Run node scripts/build_html.mjs.');
 }
 
 rmSync(work, { recursive: true, force: true });

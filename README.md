@@ -32,6 +32,10 @@ To prepare a folder of photos for a report, choose the folder, strip, then downl
 * **An optional canvas re-encode for images,** with the quality loss stated next to the control: a new PNG, first frame only, color and bit depth can change.
 * **A before/after report from a fresh scan of the output.** The page does not call a file clean when that scan still finds metadata.
 * **Download one file, or all of them as a zip.** The zip writer is in the page. Nothing is fetched to build it. Those names keep the original file name plus `-stripped`.
+* **Options, all off until you turn them on.** Keep the orientation flag, accept tracked changes, remove comments, and remove custom XML parts. [Options](#options) says what each one does.
+* **A scan report.** A zip with what was found in each file, values included, as JSON and CSV. Nothing is stripped. See [Scan report](#scan-report).
+* **Work happens off the page.** Scanning and stripping run in a background worker built from the page's own script, so a large file does not freeze the page. A progress bar shows where a run is, and Cancel stops it.
+* **A command line.** The same engine runs under Node for batches and CI. See [Command line](#command-line).
 * **Choose a folder.** The file list already takes several files at once. **Choose a folder** adds every file the browser lists, including files in subfolders.
 * **Clean pack.** After a strip, download a zip of the outputs plus a JSON, CSV, and plain-text manifest. Output names can be a prefix and a sequence number. The manifest records field names that were removed, not the values.
 
@@ -59,6 +63,54 @@ Files that could not be stripped are listed in the manifest and left out of the 
 
 The page still shows metadata values on screen while you review a file. That list stays in the browser. It is not copied into the pack.
 
+## Options
+
+Every option is off until you turn it on. Each one keeps something or removes something that the default leaves alone.
+
+* **Keep the orientation flag.** JPEG, PNG, and WebP. A photo taken in portrait stores a flag that tells a viewer to turn it. The flag lives in the EXIF block, so it goes with it, and the photo can then display sideways. With this option the output carries a new EXIF block that holds the orientation and nothing else. The re-scan shows it as its own row and does not count it as metadata. ExifTool will list one tag, `Orientation`. TIFF and HEIC keep their orientation without this option.
+* **Accept tracked changes.** Word, Excel, and OpenDocument. Inserted text stays, deleted text is removed for good, moved text stays where it was moved to, and formatting changes keep the new formatting. Excel's shared-workbook change log is removed. In Word, a deleted paragraph mark is cleared without joining the two paragraphs, and a tracked cell deletion or merge is left in place and still reported.
+* **Remove comments.** Word, Excel, PowerPoint, and OpenDocument. The comment parts, their author lists, and the marks that anchor them in the text are removed. In Excel the note shapes go too, unless the same drawing part also holds form controls.
+* **Remove custom XML parts.** Word, Excel, and PowerPoint. These parts can hold document-library properties. A content control bound to one keeps the text it last showed.
+
+Without these options, tracked changes, comments, and custom XML parts are left in place and reported, and the file comes back as still carrying metadata.
+
+## Scan report
+
+**Download scan report** writes `exif-exorcist-scan-report.zip` with `scan-report.json` and `scan-report.csv`. It is the opposite of the clean pack manifest: it lists every field the scan read, with its value, for someone who is examining files. Nothing is stripped.
+
+For each file it gives the file's own name (never the folder), its SHA-256, size, format, and the fields found. When a file carries a GPS position, the report also gives it as signed decimal degrees. The report holds the same personal data the files do. Treat it the same way.
+
+## Command line
+
+`scripts/exif-exorcist.mjs` runs the engine from `src/` under Node 18 or later. It fetches nothing.
+
+```
+node scripts/exif-exorcist.mjs scan  <path...> [--json] [--report report.zip]
+node scripts/exif-exorcist.mjs strip <path...> --out <dir> [options]
+```
+
+A path is a file or a folder. Folders are read with their subfolders. `scan` changes nothing. `strip` writes a stripped copy of each file into `--out` and leaves the originals as they were. It does not replace a file that is already in `--out` unless `--force` is given.
+
+| Option | What it does |
+| --- | --- |
+| `--pack` | Write one clean pack zip to `--out` in place of separate files. |
+| `--prefix <text>` | With `--pack`: neutral filenames, `<text>-001` and so on. |
+| `--manifest-names`, `--original-hashes` | With `--pack`: the two opt-in manifest columns. |
+| `--keep-orientation`, `--accept-changes`, `--remove-comments`, `--remove-custom-xml` | The same [options](#options) the page has. |
+| `--require-clear` | Exit with status 2 unless every file ends as "No metadata detected". For CI. |
+
+Exit status is 0 when the run finished, 1 when it could not run, and 2 when `--require-clear` was not met.
+
+## Verify a release
+
+Each release has two files: `Exif-Exorcist-vX.Y.html` and `Exif-Exorcist-vX.Y.html.sha256`. Put them in one folder and check the page against its checksum before you open it:
+
+```
+sha256sum -c Exif-Exorcist-vX.Y.html.sha256
+```
+
+On macOS use `shasum -a 256 -c`. On Windows, `Get-FileHash Exif-Exorcist-vX.Y.html` prints the hash to compare by eye. The build is reproducible, so `node scripts/build_html.mjs vX.Y` on a checkout of the tag writes the same bytes.
+
 ## Supported formats
 
 | Format | How it is recognized | What lossless mode does | Level |
@@ -68,18 +120,25 @@ The page still shows metadata values on screen while you review a file. That lis
 | WebP | `RIFF` / `WEBP` | Removes EXIF, XMP, and ICCP chunks and clears those flags in `VP8X`. Removes chunks inside an animation frame that are not picture data. | Full |
 | GIF | `GIF87a` / `GIF89a` | Removes comment, plain text, application, and unrecognized extensions. Netscape and animation extensions stay, so a multi-frame GIF still animates. | Full |
 | TIFF | `II*` or `MM*` | Rebuilds a baseline TIFF with image tags only (strips or tiles, photometric interpretation, orientation, resolution). EXIF, GPS, XMP, IPTC, and ICC are not copied. Comment and application segments inside JPEGTables are removed. BigTIFF is refused and left untouched, and so is a file whose directory is cut off by the end of the file. | Full for baseline TIFF |
-| HEIC / HEIF | `ftyp` brand `heic`, `heix`, `hevc`, `hevx`, `mif1`, `msf1`, and the related HEIF brands | Zeros known Exif and XMP item extents in place so `iloc` offsets do not move. | Best effort |
+| HEIC / HEIF, AVIF | `ftyp` brand `heic`, `heix`, `hevc`, `hevx`, `mif1`, `msf1`, `avif`, and the related brands | Removes the EXIF and XMP items from the item tables (item list, locations, references, property links) and overwrites their data with zeros. The space the entries took becomes a free box, so the tables keep their size and no stored offset moves. Clears item names, description and alt-text properties, and XMP `uuid` boxes. The color profile is kept. An item of a type this tool does not know, or metadata stored in a way it does not rewrite, keeps the file from being called clear. | Full for stills. Image sequences are best effort |
+| SVG | Text that starts like XML with an `svg` element near the top | Removes the `metadata` element, Inkscape and Sodipodi attributes (file name, export path), and comments. `title` and `desc` are part of the drawing and stay. A picture stored inside the SVG as text is not checked, and such a file is not called clear. | Full |
 | PDF | `%PDF` | Rewrites unencrypted files it can parse, including cross-reference streams and object streams. Writes a new header, so text in the comment lines at the top of the file is not copied. Clears the Info dictionary, drops XMP metadata streams, and strips EXIF from embedded JPEG images, also when a second filter wraps them, and text boxes from JPEG 2000. Leaves out objects the document no longer uses, such as an older Info dictionary. Removes digital signatures, which any rewrite breaks and which name the signer. Clears the author, dates, and id on comment and markup annotations, and removes PieceInfo and page last-modified times. File attachments are left in place and reported. Encrypted PDFs are refused. | Full when the parser accepts the file |
 | DOCX, XLSX, PPTX, and their template, slide show, and macro-enabled kinds | ZIP package plus `[Content_Types].xml` | Removes `docProps` (including the thumbnail), property parts kept elsewhere in the package, digital signatures, and printer settings. Clears `author` attributes, revision dates and save ids, the attached template, and the mail merge source. Removes the document id Word and Excel store, and the PowerPoint change log (`changesInfos`, `revisionInfo`), which names each editor. Only attributes on tags are changed: a sentence in the document such as `userName="admin"` is left as written. Runs the image stripper on embedded media and removes editor data from SVG pictures. Macros, embedded OLE objects, tracked changes, data connections, links to local files, and custom XML parts are left in place and reported. | Full |
 | ODT, ODS, ODP | ZIP package plus the ODF `mimetype` entry | Replaces `meta.xml` with an empty `office:meta`, also inside embedded objects. Removes digital signatures. Clears comment and change-tracking authors, resets their dates, and clears the printer and data source names in `settings.xml`. Tracked changes are left in place and reported. The mimetype entry stays first and uncompressed. | Full |
 | MP3 | `ID3` or a valid MPEG frame sync | Removes ID3v2 (at the start or the end), ID3v1, Lyrics3, and an APEv2 tag at the end. A file with an ID3 tag in front of something that is not MPEG audio (FLAC or AAC, for example) is refused. | Full |
-| MP4, MOV, M4A | `ftyp`, or a QuickTime `moov` / `mdat` / `wide` atom | Removes `udta`, iTunes `meta`, and XMP (`uuid` and `XMP_`). Zeros creation and modification times in `mvhd`, `tkhd`, and `mdhd`. Rewrites `stco` / `co64` after the file shrinks. | Best effort |
+| FLAC | `fLaC`, also behind an ID3 tag | Removes tags, pictures, application blocks, cue sheets, padding, and ID3 tags in front of or after the stream. Stream information and the seek table stay. | Full |
+| Ogg Vorbis, Opus | `OggS` | Replaces the tag packet of each stream with an empty one (no tags, no encoder name), lays the header pages out again, and renumbers and re-checksums every page. A file with a stream that is not Vorbis or Opus audio is refused. | Full |
+| WAV | `RIFF` / `WAVE` | Keeps the format, sample data, sample count, cue, loop, and peak chunks. Removes everything else: INFO lists, the broadcast extension, iXML and XMP, ID3. | Full |
+| DOC, XLS, PPT | OLE compound file with a Word, Excel, or PowerPoint stream | Overwrites the two property streams with an empty property set of the same size, so no sector moves. Blanks the user name Excel and PowerPoint store, and in Word the document dates, comment author names, and the list of people who last saved the file with the paths they saved to. Names in tracked changes, the template path, and embedded objects are not touched. | Best effort |
+| MP4, MOV, M4A | `ftyp`, or a QuickTime `moov` / `mdat` / `wide` atom | Removes `udta`, iTunes `meta`, and XMP (`uuid` and `XMP_`). Removes timed metadata tracks (the tracks a camera, phone, or drone writes GPS and motion into) and overwrites their samples with zeros. Zeros creation and modification times in `mvhd`, `tkhd`, and `mdhd`. Rewrites `stco` / `co64` after the file shrinks. Subtitle and text tracks are left in place and reported. | Best effort |
 
-AVIF, BigTIFF, XLSB, encrypted PDF, ZIP64, and ZIP files that are not Office or ODF packages are recognized only so they can be refused. They are not modified, and they are not reported as clear.
+BigTIFF, XLSB, encrypted PDF, ZIP64, OLE files that are not Word, Excel, or PowerPoint documents, and ZIP files that are not Office or ODF packages are recognized only so they can be refused. They are not modified, and they are not reported as clear.
 
 ## Limitations
 
-* Best-effort output is not a certification. Timed GPS and other sample data inside an MP4 or MOV can remain even after user-data atoms are gone. HEIC extents this tool does not understand are left in place.
+* Best-effort output is not a certification. In a fragmented MP4, or one whose sample tables this tool cannot follow, a timed metadata track is taken off the track list but its recorded data stays in the file. The notes say when that happened.
+* A subtitle or text track in a video is content, so it stays. Some drones and dash cameras write GPS into one. The scan reports the track, and a file that has one is reported as still carrying metadata.
+* Old Office files (`.doc`, `.xls`, `.ppt`) are best effort. Save the file in the newer format and strip that when you need a full clean.
 * Codec and handler strings inside an MP4 sample description are part of the media structure and are not scrubbed.
 * Some things are part of the document and are not removed: tracked changes and their deleted text, macros, embedded OLE objects, PDF attachments, spreadsheet data connections, links to files on the author's machine, and custom XML parts. The scan lists them, and a file that still has one is reported as still carrying metadata. Resolve them in the application that made the file, then strip again.
 * A rewritten Office or ODF file is compressed again when the browser provides `CompressionStream`, so it stays close to the size it was. Without it the parts are written uncompressed and the file is larger. It opens the same either way.
@@ -87,8 +146,9 @@ AVIF, BigTIFF, XLSB, encrypted PDF, ZIP64, and ZIP files that are not Office or 
 * A "digitally signed by" block printed on a PDF page is page content. The signature goes, the printed text stays.
 * The encoder name that LAME and similar tools write inside the first MP3 frame is not removed.
 * PDF layer (optional content) creator names and form field values are not examined.
-* An EXIF orientation flag goes with the EXIF block in JPEG, PNG, and WebP. The pixels are not rotated, so a photo taken in portrait can display sideways. The result notes say when this happened.
-* ICC profiles are removed. Colors can shift. The Adobe JPEG APP14 marker is kept so CMYK files still decode.
+* The whole file is held in memory while it is worked on, so very large videos need a machine with memory to match.
+* An EXIF orientation flag goes with the EXIF block in JPEG, PNG, and WebP. The pixels are not rotated, so a photo taken in portrait can display sideways. The result notes say when this happened. Turn on **Keep the orientation flag** to keep it.
+* ICC profiles are removed from JPEG, PNG, WebP, and TIFF. Colors can shift. HEIC and AVIF keep theirs. The Adobe JPEG APP14 marker is kept so CMYK files still decode.
 * A Word document that talks about GPS in its own paragraph still contains that sentence. If the text contains a marker such as `GPSLatitude`, the re-scan says metadata remains.
 * Canvas re-encode is a different file. It is the right tool when you accept quality loss. It is the wrong tool when you need the original encoding.
 * This page does not remove faces, plates, or screens. The files on disk keep their names. A clean pack can give the downloaded copies neutral filenames. Text that is visible in the picture stays.
@@ -97,14 +157,16 @@ AVIF, BigTIFF, XLSB, encrypted PDF, ZIP64, and ZIP files that are not Office or 
 
 ## Development
 
-The page is one file, built from `src/`. It is not committed. `src/engine-raster.js` is the utilities and the JPEG, PNG, GIF, WebP, and TIFF strip and scan helpers. `src/engine-containers.js` is the containers (ISO-BMFF), PDF, clean pack, and the public API. They are one script, split so the tests can read it. `node scripts/build_html.mjs` concatenates those files with `src/shell.html` and `src/ui.js` and writes `Exif-Exorcist-v1.0.html`. Pass a version tag to build a release file: `node scripts/build_html.mjs v1.1` writes `Exif-Exorcist-v1.1.html` and sets the badge, the title, the engine `VERSION`, and the other v1.0 labels on the page for that tag. A two-part tag uses patch 0, so `v1.1` is engine `1.1.0`. The test fails if the default HTML and `src/` drift.
+The page is one file, built from `src/`. It is not committed. `src/engine-raster.js` is the utilities and the JPEG, PNG, GIF, WebP, and TIFF strip and scan helpers. `src/engine-formats.js` is FLAC, WAV, Ogg, and the old Office formats. `src/engine-containers.js` is the containers (ISO-BMFF), PDF, Office packages, clean pack, scan report, and the public API. They are one script, in that order, split so the tests can read it. `node scripts/build_html.mjs` concatenates those files with `src/shell.html` and `src/ui.js` and writes `Exif-Exorcist-v1.0.html`. Pass a version tag to build a release file: `node scripts/build_html.mjs v1.1` writes `Exif-Exorcist-v1.1.html` and sets the badge, the title, the engine `VERSION`, and the other v1.0 labels on the page for that tag. A two-part tag uses patch 0, so `v1.1` is engine `1.1.0`. The test fails if the default HTML and `src/` drift.
 
 ```
 node scripts/build_html.mjs
 node tests/run_tests.mjs
 ```
 
-The tests generate sample files, strip them with the script inside the HTML file, and check the outputs with ExifTool. They expect `exiftool`, `ffmpeg`, `qpdf`, Python 3, Pillow, and piexif on the machine running them. Build the HTML before running the tests.
+The tests generate sample files, strip them with the script inside the HTML file, and check the outputs with ExifTool. They expect `exiftool`, `ffmpeg` (with its `ffprobe`, and the Vorbis and Opus encoders), `qpdf`, `unzip`, Python 3, Pillow, and piexif on the machine running them. Build the HTML before running the tests.
+
+The tests run the engine under Node. They do not open the page in a browser, so check the page by hand after a change to `src/ui.js` or `src/shell.html`: drop a few files, strip them, cancel a run, and download each kind of zip.
 
 ## Acknowledgments & Credits
 
@@ -116,7 +178,7 @@ ExifTool is the tool the test suite checks against, and it is still the referenc
 
 ### The format authors
 
-JPEG, PNG, TIFF, GIF, WebP, ISO BMFF, PDF, ID3, ECMA-376, and ODF are documented well enough that a browser can remove the containers without a server. The stripper follows those public layouts.
+JPEG, PNG, TIFF, GIF, WebP, ISO BMFF, HEIF, PDF, ID3, FLAC, Ogg, RIFF, ECMA-376, ODF, and the old Office binary formats are documented well enough that a browser can remove the containers without a server. The stripper follows those public layouts.
 
 ### mat2
 
