@@ -106,8 +106,29 @@ jobs:
           printf 'asset=%s\n' "$asset" >> "$GITHUB_OUTPUT"
           echo "Release asset ${asset} matches tag ${TAG} (engine version ${semver})."
 
-      - name: Attach the HTML file to the GitHub Release
+      # A checksum next to the page, so a downloaded copy can be checked
+      # with `sha256sum -c` before it is opened.
+      - name: Write the SHA-256 of the release file
+        id: sum
+        shell: bash
+        env:
+          ASSET: ${{ steps.asset.outputs.asset }}
+        run: |
+          set -euo pipefail
+          sha256sum "$ASSET" > "${ASSET}.sha256"
+          sha256sum -c "${ASSET}.sha256"
+          {
+            echo "### SHA-256"
+            echo '```'
+            cat "${ASSET}.sha256"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          printf 'checksum=%s\n' "${ASSET}.sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Attach the HTML file and its checksum to the GitHub Release
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
-          files: ${{ steps.asset.outputs.asset }}
+          files: |
+            ${{ steps.asset.outputs.asset }}
+            ${{ steps.sum.outputs.checksum }}
           fail_on_unmatched_files: true

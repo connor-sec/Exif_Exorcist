@@ -71,189 +71,414 @@
 
   /* ------------------------------------------------------------------ HEIC */
 
-  function parseIloc(payload) {
-    if (payload.length < 8) return [];
-    var ver = payload[0];
-    var siz = u16be(payload, 4);
+  /* Where each item's data is. Positions are offsets into the file, so an
+     entry can be cut out of the table byte for byte. */
+  function parseIloc(bytes, box) {
+    var ps = box.start + box.header;
+    var out = { items: [], itemsStart: 0, version: 0, ok: false };
+    if (ps + 8 > box.end) return out;
+    var ver = bytes[ps];
+    var siz = u16be(bytes, ps + 4);
     var noff = siz >> 12;
     var nlen = (siz >> 8) & 15;
     var nbas = (siz >> 4) & 15;
     var nind = siz & 15;
-    var pos = ver < 2 ? 8 : 10;
-    var num = ver < 2 ? u16be(payload, 6) : u32be(payload, 6);
+    var pos = ps + (ver < 2 ? 8 : 10);
+    if (pos > box.end) return out;
+    var num = ver < 2 ? u16be(bytes, ps + 6) : u32be(bytes, ps + 6);
+    out.version = ver;
+    out.itemsStart = pos;
     function getVar(n) {
       if (!n) return 0;
-      var v = n === 8 ? u64be(payload, pos) : u32be(payload, pos);
+      var v = n === 8 ? u64be(bytes, pos) : (n === 2 ? u16be(bytes, pos) : u32be(bytes, pos));
       pos += n;
       return v;
     }
-    var out = [];
+    function sizeOk(n) { return n === 0 || n === 2 || n === 4 || n === 8; }
+    if (ver > 2 || !sizeOk(noff) || !sizeOk(nlen) || !sizeOk(nbas) || !sizeOk(nind)) return out;
     /* The counts come from the file. Stop at the end of the box instead of
        trusting a count that can claim four billion items. */
     for (var i = 0; i < num; i++) {
-      if (pos + 6 > payload.length) break;
-      var id = ver < 2 ? u16be(payload, pos) : u32be(payload, pos);
+      var start = pos;
+      var head = (ver < 2 ? 2 : 4) + ((ver === 1 || ver === 2) ? 2 : 0) + 2 + nbas + 2;
+      if (pos + head > box.end) return out;
+      var id = ver < 2 ? u16be(bytes, pos) : u32be(bytes, pos);
       pos += ver < 2 ? 2 : 4;
       var construction = 0;
-      if (ver === 1 || ver === 2) { construction = u16be(payload, pos) & 15; pos += 2; }
-      var dataRef = u16be(payload, pos); pos += 2;
+      if (ver === 1 || ver === 2) { construction = u16be(bytes, pos) & 15; pos += 2; }
+      var dataRef = u16be(bytes, pos); pos += 2;
       var base = getVar(nbas);
-      if (pos + 2 > payload.length) break;
-      var extNum = u16be(payload, pos); pos += 2;
+      var extNum = u16be(bytes, pos); pos += 2;
+      var per = ((ver === 1 || ver === 2) ? nind : 0) + noff + nlen;
+      if (pos + extNum * per > box.end) return out;
       var extents = [];
-      var whole = true;
       for (var j = 0; j < extNum; j++) {
-        if (pos + ((ver === 1 || ver === 2) ? nind : 0) + noff + nlen > payload.length) { whole = false; break; }
         if ((ver === 1 || ver === 2) && nind) getVar(nind);
         extents.push({ offset: getVar(noff), length: getVar(nlen) });
       }
-      if (!whole) break;
-      out.push({ id: id, construction: construction, dataRef: dataRef, base: base, extents: extents });
+      out.items.push({ id: id, construction: construction, dataRef: dataRef, base: base, extents: extents, start: start, end: pos });
     }
+    out.ok = true;
     return out;
   }
 
-  function parseInfe(payload) {
-    if (payload.length < 8) return null;
-    var ver = payload[0];
-    var pos = 4;
-    var id = 0;
-    var type = '';
-    var contentType = '';
+  function parseInfe(bytes, box) {
+    var ps = box.start + box.header;
+    if (ps + 8 > box.end) return null;
+    var ver = bytes[ps];
+    var pos = ps + 4;
+    var info = { id: 0, type: '', contentType: '', name: '', nameStart: 0, nameEnd: 0, start: box.start, end: box.end };
     if (ver === 0 || ver === 1) {
-      id = u16be(payload, pos);
-      return { id: id, type: '', contentType: '' };
+      info.id = u16be(bytes, pos);
+      return info;
     }
-    if (ver === 2) id = u16be(payload, pos), pos += 2;
-    else if (ver === 3) id = u32be(payload, pos), pos += 4;
+    if (ver === 2) { info.id = u16be(bytes, pos); pos += 2; }
+    else if (ver === 3) { info.id = u32be(bytes, pos); pos += 4; }
     else return null;
     pos += 2;
-    type = ascii(payload, pos, 4);
+    if (pos + 4 > box.end) return null;
+    info.type = ascii(bytes, pos, 4);
     pos += 4;
-    var name = readCString(payload, pos);
-    pos = name.end;
-    if (type === 'mime') contentType = readCString(payload, pos).s;
-    return { id: id, type: type, contentType: contentType };
+    info.nameStart = pos;
+    while (pos < box.end && bytes[pos] !== 0) pos++;
+    info.nameEnd = pos;
+    info.name = latin1(bytes.subarray(info.nameStart, info.nameEnd));
+    pos++;
+    if (info.type === 'mime' && pos < box.end) {
+      var cs = pos;
+      while (pos < box.end && bytes[pos] !== 0) pos++;
+      info.contentType = latin1(bytes.subarray(cs, pos));
+    }
+    return info;
   }
 
-  function heifItems(bytes) {
+  /* Item types that are pictures or are built from pictures. */
+  var HEIF_IMAGE_TYPES = { hvc1: 1, hev1: 1, av01: 1, avc1: 1, vvc1: 1, jpeg: 1, j2k1: 1, grid: 1, iden: 1, iovl: 1, tmap: 1, unci: 1, mski: 1 };
+  /* Properties that are text about the picture: a description, tags, alt text. */
+  var HEIF_TEXT_PROPS = { udes: 1, altt: 1 };
+  /* Top-level boxes a still picture is made of. */
+  var HEIF_TOP = { ftyp: 1, meta: 1, mdat: 1, free: 1, skip: 1 };
+
+  function heifLayout(bytes) {
     var top = parseBoxes(bytes, 0, bytes.length);
-    var meta = null;
-    for (var i = 0; i < top.length; i++) if (top[i].type === 'meta') meta = top[i];
-    if (!meta) return [];
-    var children = parseBoxes(bytes, meta.start + meta.header + 4, meta.end);
-    var infos = {};
-    var locs = [];
-    for (var c = 0; c < children.length; c++) {
-      var box = children[c];
-      var payload = bytes.subarray(box.start + box.header, box.end);
-      if (box.type === 'iloc') locs = parseIloc(payload);
-      if (box.type === 'iinf') {
-        var skip = payload[0] === 0 ? 6 : 8;
-        var infes = parseBoxes(payload, skip, payload.length);
+    var lay = {
+      top: top, meta: null, children: [], infos: [], byId: {}, iloc: null, idat: null,
+      whole: top.length > 0 && top[top.length - 1].end === bytes.length, metaCount: 0, props: []
+    };
+    for (var i = 0; i < top.length; i++) if (top[i].type === 'meta') { lay.metaCount++; if (!lay.meta) lay.meta = top[i]; }
+    if (!lay.meta || lay.meta.start + lay.meta.header + 4 > lay.meta.end) return lay;
+    lay.children = parseBoxes(bytes, lay.meta.start + lay.meta.header + 4, lay.meta.end);
+    for (var c = 0; c < lay.children.length; c++) {
+      var box = lay.children[c];
+      var ps = box.start + box.header;
+      if (box.type === 'iloc' && !lay.iloc) lay.iloc = parseIloc(bytes, box);
+      if (box.type === 'idat' && !lay.idat) lay.idat = box;
+      if (box.type === 'iinf' && ps + 6 <= box.end) {
+        var infes = parseBoxes(bytes, ps + (bytes[ps] === 0 ? 6 : 8), box.end);
         for (var k = 0; k < infes.length; k++) {
           if (infes[k].type !== 'infe') continue;
-          var info = parseInfe(payload.subarray(infes[k].start + infes[k].header, infes[k].end));
-          if (info) infos[info.id] = info;
+          var info = parseInfe(bytes, infes[k]);
+          if (info) { lay.infos.push(info); lay.byId[info.id] = info; }
+        }
+      }
+      if (box.type === 'iprp') {
+        var kids = parseBoxes(bytes, ps, box.end);
+        for (var p = 0; p < kids.length; p++) {
+          if (kids[p].type === 'ipco') lay.props = lay.props.concat(parseBoxes(bytes, kids[p].start + kids[p].header, kids[p].end));
         }
       }
     }
-    return locs.map(function (loc) {
-      var info = infos[loc.id] || { type: '', contentType: '' };
-      return {
-        id: loc.id, type: info.type, contentType: info.contentType || '',
-        construction: loc.construction, dataRef: loc.dataRef, base: loc.base, extents: loc.extents
-      };
-    });
+    return lay;
+  }
+
+  function heifLocFor(lay, id) {
+    if (!lay.iloc) return null;
+    for (var i = 0; i < lay.iloc.items.length; i++) if (lay.iloc.items[i].id === id) return lay.iloc.items[i];
+    return null;
   }
 
   function isHeifMetaItem(it) {
     var t = it.type;
-    if (t === 'Exif' || t === 'xml ' || t === 'mime') {
-      if (t === 'mime' && it.contentType && !/xml|xmp|rdf/i.test(it.contentType)) return false;
-      return true;
-    }
+    if (t === 'Exif' || t === 'xml ' || t === 'uri ') return true;
+    if (t === 'mime') return !it.contentType || /xml|xmp|rdf/i.test(it.contentType);
     return false;
   }
 
-  function readHeifExtent(bytes, it) {
-    var parts = [];
-    for (var i = 0; i < it.extents.length; i++) {
-      var start = (it.base || 0) + it.extents[i].offset;
-      var len = it.extents[i].length;
-      if (start < 0 || len < 0 || start + len > bytes.length) return null;
-      parts.push(bytes.subarray(start, start + len));
+  /* File ranges an item's data occupies, or null when they cannot be worked
+     out (data in another file, or built from another item). */
+  function heifRanges(bytes, lay, loc) {
+    if (!loc || loc.dataRef || loc.construction > 1) return null;
+    var origin = 0;
+    var limit = bytes.length;
+    if (loc.construction === 1) {
+      if (!lay.idat) return null;
+      origin = lay.idat.start + lay.idat.header;
+      limit = lay.idat.end;
     }
+    var out = [];
+    for (var i = 0; i < loc.extents.length; i++) {
+      var start = origin + (loc.base || 0) + loc.extents[i].offset;
+      var end = start + loc.extents[i].length;
+      if (!(start >= origin) || !(end >= start) || end > limit) return null;
+      out.push([start, end]);
+    }
+    return out;
+  }
+
+  function heifRead(bytes, ranges) {
+    var parts = [];
+    for (var i = 0; i < ranges.length; i++) parts.push(bytes.subarray(ranges[i][0], ranges[i][1]));
     return concat(parts);
+  }
+
+  function anyNonZero(bytes, start, end) {
+    for (var z = start; z < end; z++) if (bytes[z] !== 0) return true;
+    return false;
   }
 
   function scanHeic(bytes) {
     var items = [];
-    var list = heifItems(bytes);
-    for (var i = 0; i < list.length; i++) {
-      var it = list[i];
-      if (!isHeifMetaItem(it)) continue;
-      if (it.dataRef) {
-        items.push(item(it.type || 'item', 'Metadata item is not stored in this file', 'HEIF', 'HEIC item'));
+    var lay = heifLayout(bytes);
+    for (var i = 0; i < lay.infos.length; i++) {
+      var it = lay.infos[i];
+      if (it.name && it.type !== 'mime' && it.type !== 'uri ' && it.type !== 'Exif') {
+        items.push(item('Item name', asciiText(it.name), 'HEIF', 'HEIC item ' + it.id));
+      }
+      if (!isHeifMetaItem(it)) {
+        if (it.type && !HEIF_IMAGE_TYPES[it.type]) items.push(item('Item', 'Item of a type this tool does not know (' + asciiText(it.type) + ')', 'HEIF', 'HEIC item ' + it.id));
         continue;
       }
-      var payload = readHeifExtent(bytes, it);
-      if (!payload || !payload.length) continue;
-      var allZero = true;
-      for (var z = 0; z < payload.length; z++) if (payload[z] !== 0) { allZero = false; break; }
-      if (allZero) continue;
+      var loc = heifLocFor(lay, it.id);
+      var ranges = heifRanges(bytes, lay, loc);
+      if (!ranges) {
+        items.push(item(it.type.trim() || 'item', 'Metadata item whose data this tool cannot reach', 'HEIF', 'HEIC item'));
+        continue;
+      }
+      var payload = heifRead(bytes, ranges);
+      if (!payload.length || !anyNonZero(payload, 0, payload.length)) {
+        items.push(item(it.type.trim() || 'item', 'Empty metadata item', 'HEIF', 'HEIC item', { structural: true }));
+        continue;
+      }
       if (it.type === 'Exif') {
         var parsed = [];
         if (payload.length > 8 && (ascii(payload, 4, 2) === 'II' || ascii(payload, 4, 2) === 'MM')) {
-          var skip = 4 + u32be(payload, 0);
-          parsed = parseTiffMetadata(payload, skip, 'HEIC Exif');
+          parsed = parseTiffMetadata(payload, 4 + u32be(payload, 0), 'HEIC Exif');
         } else if (ascii(payload, 0, 6) === 'Exif\x00\x00') parsed = parseTiffMetadata(payload, 6, 'HEIC Exif');
+        else if (payload.length > 10 && ascii(payload, 4, 6) === 'Exif\x00\x00') parsed = parseTiffMetadata(payload, 10, 'HEIC Exif');
         else parsed = parseTiffMetadata(payload, 0, 'HEIC Exif');
         if (parsed.length) items.push.apply(items, parsed);
         else items.push(item('Exif', 'Exif item (' + payload.length + ' bytes)', 'HEIF', 'HEIC Exif'));
       } else {
         var xmp = parseXmp(payload, 'HEIC XMP');
         if (xmp.length) items.push.apply(items, xmp);
-        else items.push(item(it.type, 'Metadata item (' + payload.length + ' bytes)', 'HEIF', 'HEIC item'));
+        else items.push(item(it.type.trim(), 'Metadata item (' + payload.length + ' bytes)', 'HEIF', 'HEIC item'));
       }
     }
+    for (var p = 0; p < lay.props.length; p++) {
+      var prop = lay.props[p];
+      if (!HEIF_TEXT_PROPS[prop.type]) continue;
+      var text = asciiText(latin1(bytes.subarray(Math.min(prop.end, prop.start + prop.header + 4), prop.end)).replace(/\u0000+/g, ' '));
+      items.push(item(prop.type === 'udes' ? 'Description' : 'Alt text', text || '(' + (prop.size - prop.header) + ' bytes)', 'HEIF', 'HEIC property'));
+    }
+    for (var b = 0; b < lay.top.length; b++) {
+      var box = lay.top[b];
+      var body = box.start + box.header;
+      if (box.type === 'uuid' && isXmpUuid(bytes, box)) {
+        if (anyNonZero(bytes, Math.min(box.end, body + 16), box.end)) items.push.apply(items, parseXmp(bytes.subarray(body + 16, box.end), 'HEIC XMP'));
+      } else if (box.type === 'uuid') {
+        items.push(item('uuid box', 'Application data (' + (box.end - body) + ' bytes)', 'HEIF', 'HEIC uuid'));
+      } else if ((box.type === 'free' || box.type === 'skip') && anyNonZero(bytes, body, box.end)) {
+        items.push(item('Free space', 'Unused space that is not empty (' + (box.end - body) + ' bytes)', 'HEIF', 'HEIC ' + box.type));
+      }
+    }
+    if (lay.top.length && !lay.whole) items.push(item('Trailing data', (bytes.length - lay.top[lay.top.length - 1].end) + ' bytes after the last box', 'HEIF', 'HEIC trailer'));
     return items;
   }
 
-  function stripHeic(bytes) {
+  function asciiText(s) {
+    return String(s).replace(/[^\x20-\x7e]+/g, ' ').trim().slice(0, 200);
+  }
+
+  function boxWith(type, payloadParts) {
+    var body = concat(payloadParts);
+    var head = new Uint8Array(8);
+    setU32be(head, 0, 8 + body.length);
+    for (var i = 0; i < 4; i++) head[4 + i] = type.charCodeAt(i);
+    return concat([head, body]);
+  }
+
+  /* The four tables that name items, written again without the given ids.
+     Returns null when a table is in a shape this code does not rewrite. */
+  function heifTablesWithout(bytes, lay, gone) {
+    var parts = [];
+    for (var c = 0; c < lay.children.length; c++) {
+      var box = lay.children[c];
+      var ps = box.start + box.header;
+      var whole = bytes.subarray(box.start, box.end);
+      if (box.type !== 'iinf' && box.type !== 'iloc' && box.type !== 'iref' && box.type !== 'ipma' && box.type !== 'iprp') { parts.push(whole); continue; }
+      if (box.header !== 8) return null;
+      if (box.type === 'iinf') {
+        var v0 = bytes[ps] === 0;
+        var infes = parseBoxes(bytes, ps + (v0 ? 6 : 8), box.end);
+        if (!infes.length || infes[infes.length - 1].end !== box.end) return null;
+        var kept = [];
+        for (var k = 0; k < infes.length; k++) {
+          var info = infes[k].type === 'infe' ? parseInfe(bytes, infes[k]) : null;
+          if (info && gone[info.id]) continue;
+          kept.push(bytes.subarray(infes[k].start, infes[k].end));
+        }
+        var ihead = bytes.slice(ps, ps + (v0 ? 6 : 8));
+        if (v0) { ihead[4] = (kept.length >> 8) & 255; ihead[5] = kept.length & 255; }
+        else setU32be(ihead, 4, kept.length);
+        parts.push(boxWith('iinf', [ihead].concat(kept)));
+      } else if (box.type === 'iloc') {
+        var loc = lay.iloc;
+        if (!loc || !loc.ok || (loc.items.length && loc.items[loc.items.length - 1].end !== box.end)) return null;
+        var lkept = [];
+        for (var l = 0; l < loc.items.length; l++) if (!gone[loc.items[l].id]) lkept.push(bytes.subarray(loc.items[l].start, loc.items[l].end));
+        var lhead = bytes.slice(ps, loc.itemsStart);
+        if (loc.version < 2) { lhead[6] = (lkept.length >> 8) & 255; lhead[7] = lkept.length & 255; }
+        else setU32be(lhead, 6, lkept.length);
+        parts.push(boxWith('iloc', [lhead].concat(lkept)));
+      } else if (box.type === 'iref') {
+        if (ps + 4 > box.end) return null;
+        var idSize = bytes[ps] === 0 ? 2 : 4;
+        var refs = parseBoxes(bytes, ps + 4, box.end);
+        if (refs.length && refs[refs.length - 1].end !== box.end) return null;
+        var rkept = [];
+        for (var r = 0; r < refs.length; r++) {
+          var rp = refs[r].start + refs[r].header;
+          if (refs[r].header !== 8 || rp + idSize + 2 > refs[r].end) return null;
+          var from = idSize === 2 ? u16be(bytes, rp) : u32be(bytes, rp);
+          var count = u16be(bytes, rp + idSize);
+          if (rp + idSize + 2 + count * idSize > refs[r].end) return null;
+          if (gone[from]) continue;
+          var tos = [];
+          for (var t = 0; t < count; t++) {
+            var at = rp + idSize + 2 + t * idSize;
+            var to = idSize === 2 ? u16be(bytes, at) : u32be(bytes, at);
+            if (!gone[to]) tos.push(bytes.subarray(at, at + idSize));
+          }
+          if (!tos.length) continue;
+          if (tos.length === count) { rkept.push(bytes.subarray(refs[r].start, refs[r].end)); continue; }
+          var rhead = bytes.slice(rp, rp + idSize + 2);
+          rhead[idSize] = (tos.length >> 8) & 255; rhead[idSize + 1] = tos.length & 255;
+          rkept.push(boxWith(refs[r].type, [rhead].concat(tos)));
+        }
+        if (rkept.length) parts.push(boxWith('iref', [bytes.subarray(ps, ps + 4)].concat(rkept)));
+      } else if (box.type === 'iprp') {
+        var kids = parseBoxes(bytes, ps, box.end);
+        if (kids.length && kids[kids.length - 1].end !== box.end) return null;
+        var pparts = [];
+        for (var q = 0; q < kids.length; q++) {
+          var kid = kids[q];
+          if (kid.type !== 'ipma') { pparts.push(bytes.subarray(kid.start, kid.end)); continue; }
+          var kp = kid.start + kid.header;
+          if (kid.header !== 8 || kp + 8 > kid.end) return null;
+          var wideId = bytes[kp] >= 1;
+          var wideIx = bytes[kp + 3] & 1;
+          var n = u32be(bytes, kp + 4);
+          var pos = kp + 8;
+          var akept = [];
+          for (var a = 0; a < n; a++) {
+            if (pos + (wideId ? 4 : 2) + 1 > kid.end) return null;
+            var aid = wideId ? u32be(bytes, pos) : u16be(bytes, pos);
+            var alen = (wideId ? 4 : 2) + 1 + bytes[pos + (wideId ? 4 : 2)] * (wideIx ? 2 : 1);
+            if (pos + alen > kid.end) return null;
+            if (!gone[aid]) akept.push(bytes.subarray(pos, pos + alen));
+            pos += alen;
+          }
+          var ahead = bytes.slice(kp, kp + 8);
+          setU32be(ahead, 4, akept.length);
+          pparts.push(boxWith('ipma', [ahead].concat(akept)));
+        }
+        parts.push(boxWith('iprp', pparts));
+      } else parts.push(whole);
+    }
+    return concat(parts);
+  }
+
+  /* HEIC and AVIF stills. The metadata items are taken out of the item
+     tables, so no reader lists them, and the bytes they pointed at are
+     overwritten with zeros. The meta box keeps its size (the space the
+     entries took becomes a free box), so no stored offset has to move. */
+  function stripHeic(bytes, format) {
     var notes = [];
     var out = bytes.slice();
-    var list = heifItems(bytes);
-    var zeroed = 0;
+    var lay = heifLayout(bytes);
     var blocked = false;
-    for (var i = 0; i < list.length; i++) {
-      var it = list[i];
-      if (!isHeifMetaItem(it)) continue;
-      if (it.construction !== 0 || it.dataRef) {
-        blocked = true;
-        notes.push('Left HEIF item ' + (it.id) + ' in place (construction ' + it.construction + ', data reference ' + it.dataRef + ').');
+    var sequence = false;
+    if (!lay.meta) {
+      notes.push('No item table (meta box) was found, so nothing was removed.');
+      return okResult(format, 'best-effort', out, notes, true);
+    }
+    if (lay.metaCount > 1 || !lay.whole) { blocked = true; notes.push('The file has a second meta box or data after its last box. That part was not checked.'); }
+    var gone = {};
+    var removed = 0;
+    for (var i = 0; i < lay.infos.length; i++) {
+      var it = lay.infos[i];
+      if (!isHeifMetaItem(it)) {
+        if (it.type && !HEIF_IMAGE_TYPES[it.type]) { blocked = true; notes.push('Left item ' + it.id + ' in place. Its type (' + asciiText(it.type) + ') is not one this tool knows.'); }
+        else if (it.name && it.nameEnd > it.nameStart) { out.fill(0, it.nameStart, it.nameEnd); notes.push('Cleared the name of item ' + it.id + '.'); }
         continue;
       }
-      for (var e = 0; e < it.extents.length; e++) {
-        var start = (it.base || 0) + it.extents[e].offset;
-        var end = start + it.extents[e].length;
-        if (start >= 0 && end <= out.length && end >= start) {
-          out.fill(0, start, end);
-          zeroed++;
-        } else blocked = true;
+      var loc = heifLocFor(lay, it.id);
+      var ranges = loc ? heifRanges(bytes, lay, loc) : [];
+      if (!ranges) {
+        blocked = true;
+        notes.push('Left metadata item ' + it.id + ' in place. Its data is stored in a way this tool does not rewrite.');
+        continue;
+      }
+      for (var e = 0; e < ranges.length; e++) out.fill(0, ranges[e][0], ranges[e][1]);
+      gone[it.id] = 1;
+      removed++;
+    }
+    if (removed) {
+      var tables = heifTablesWithout(out, lay, gone);
+      var bodyStart = lay.meta.start + lay.meta.header + 4;
+      var room = lay.meta.end - bodyStart;
+      var spare = tables ? room - tables.length : -1;
+      if (tables && (spare === 0 || spare >= 8)) {
+        out.set(tables, bodyStart);
+        if (spare) {
+          out.fill(0, bodyStart + tables.length, lay.meta.end);
+          setU32be(out, bodyStart + tables.length, spare);
+          out.set([0x66, 0x72, 0x65, 0x65], bodyStart + tables.length + 4);
+        }
+        notes.push('Removed ' + removed + ' metadata item' + (removed === 1 ? '' : 's') + ' (EXIF, XMP) from the item tables and overwrote the data with zeros. The picture data was not rewritten.');
+      } else {
+        blocked = true;
+        notes.push('Overwrote ' + removed + ' metadata item' + (removed === 1 ? '' : 's') + ' with zeros. The item tables are in a shape this tool does not rewrite, so the empty items are still listed.');
+      }
+    } else notes.push('No EXIF or XMP items were found.');
+    for (var p = 0; p < lay.props.length; p++) {
+      var prop = lay.props[p];
+      if (!HEIF_TEXT_PROPS[prop.type]) continue;
+      out.set([0x66, 0x72, 0x65, 0x65], prop.start + 4);
+      out.fill(0, prop.start + prop.header, prop.end);
+      notes.push('Removed a ' + (prop.type === 'udes' ? 'description' : 'alt text') + ' property.');
+    }
+    for (var b = 0; b < lay.top.length; b++) {
+      var box = lay.top[b];
+      var body = box.start + box.header;
+      if (box.type === 'uuid' && isXmpUuid(bytes, box)) {
+        if (body + 16 < box.end) out.fill(0, body + 16, box.end);
+        notes.push('Overwrote an XMP uuid box with zeros.');
+      } else if (box.type === 'free' || box.type === 'skip') {
+        if (anyNonZero(out, body, box.end)) { out.fill(0, body, box.end); notes.push('Cleared unused space that was not empty.'); }
+      } else if (box.type === 'moov' || box.type === 'moof') {
+        sequence = true;
+      } else if (!HEIF_TOP[box.type]) {
+        blocked = true;
+        notes.push('Left a ' + asciiText(box.type) + ' box in place. It was not checked.');
       }
     }
-    var top = parseBoxes(out, 0, out.length);
-    for (var b = 0; b < top.length; b++) {
-      if (top[b].type === 'uuid' && isXmpUuid(out, top[b])) {
-        var s = top[b].start + top[b].header + 16;
-        if (s < top[b].end) out.fill(0, s, top[b].end);
-        notes.push('Zeroed an XMP uuid box without moving sample offsets.');
-      }
+    if (sequence) {
+      notes.push('This file is an image sequence (it has a movie box). Sequences are best effort, and this result is not a certification.');
+      return okResult(format, 'best-effort', out, notes, true);
     }
-    notes.unshift(zeroed ? ('Zeroed ' + zeroed + ' HEIF metadata extent(s). The image item was not rewritten.') : 'No HEIF Exif/XMP extents were found to zero.');
-    notes.push('HEIC handling is best effort. A re-scan that finds nothing is not a certification.');
-    return okResult('heic', 'best-effort', out, notes, true || blocked);
+    notes.push('The color profile, if there is one, is kept so colors do not shift.');
+    return okResult(format, 'full', out, notes, blocked);
   }
 
   /* ------------------------------------------------------------------ MP4 / MOV / M4A */
@@ -345,6 +570,13 @@
       }
     }
     walk(0, bytes.length);
+    var tracks = qtTracks(bytes);
+    for (var t = 0; t < tracks.length; t++) {
+      var tr = tracks[t];
+      var what = 'Track ' + tr.id + ' (' + asciiText(tr.handler) + (tr.sample ? ', ' + asciiText(tr.sample) : '') + ')';
+      if (tr.timedMeta) items.push(item('Timed metadata track', what + '. Sensor data recorded over time. On cameras, phones, and drones this is where GPS and motion are written.', 'QuickTime', 'MP4 track'));
+      else if (tr.text) items.push(item('Text track', what + '. Subtitles or captions. Some drones and dash cameras write GPS here. It is left in place. Remove the track in a video editor if it should not be shared.', 'QuickTime', 'MP4 track'));
+    }
     return items;
   }
 
@@ -382,6 +614,96 @@
       }
     }
     return items;
+  }
+
+  /* ---- tracks ----
+     A camera, phone, or drone can record GPS, motion, and other sensor data
+     as a track of its own, sample by sample, next to the picture and sound. */
+  var TIMED_META_HANDLERS = { meta: 1, camm: 1 };
+  var TIMED_META_SAMPLES = { gpmd: 1, mebx: 1, camm: 1, rtmd: 1, fdsc: 1, mett: 1, metx: 1, urim: 1 };
+  var TEXT_HANDLERS = { text: 1, sbtl: 1, subt: 1, clcp: 1 };
+
+  function findBox(bytes, start, end, path) {
+    var boxes = parseBoxes(bytes, start, end);
+    for (var i = 0; i < boxes.length; i++) {
+      if (boxes[i].type !== path[0]) continue;
+      if (path.length === 1) return boxes[i];
+      return findBox(bytes, boxes[i].start + boxes[i].header, boxes[i].end, path.slice(1));
+    }
+    return null;
+  }
+
+  function qtTracks(bytes) {
+    var out = [];
+    var top = parseBoxes(bytes, 0, bytes.length);
+    for (var t = 0; t < top.length; t++) {
+      if (top[t].type !== 'moov') continue;
+      var kids = parseBoxes(bytes, top[t].start + top[t].header, top[t].end);
+      for (var k = 0; k < kids.length; k++) {
+        if (kids[k].type !== 'trak') continue;
+        var trak = kids[k];
+        var from = trak.start + trak.header;
+        var info = { box: trak, id: 0, handler: '', sample: '', stbl: null };
+        var tkhd = findBox(bytes, from, trak.end, ['tkhd']);
+        if (tkhd) {
+          var tp = tkhd.start + tkhd.header;
+          var idAt = tp + 4 + (bytes[tp] === 1 ? 16 : 8);
+          if (idAt + 4 <= tkhd.end) info.id = u32be(bytes, idAt);
+        }
+        var hdlr = findBox(bytes, from, trak.end, ['mdia', 'hdlr']);
+        if (hdlr && hdlr.start + hdlr.header + 12 <= hdlr.end) info.handler = ascii(bytes, hdlr.start + hdlr.header + 8, 4);
+        info.stbl = findBox(bytes, from, trak.end, ['mdia', 'minf', 'stbl']);
+        if (info.stbl) {
+          var stsd = findBox(bytes, info.stbl.start + info.stbl.header, info.stbl.end, ['stsd']);
+          if (stsd && stsd.start + stsd.header + 16 <= stsd.end) info.sample = ascii(bytes, stsd.start + stsd.header + 12, 4);
+        }
+        info.timedMeta = !!(TIMED_META_HANDLERS[info.handler] || TIMED_META_SAMPLES[info.sample]);
+        info.text = !info.timedMeta && !!TEXT_HANDLERS[info.handler];
+        out.push(info);
+      }
+    }
+    return out;
+  }
+
+  /* The file ranges a track's samples occupy, worked out from its chunk
+     offsets, samples per chunk, and sample sizes. Null when a table is
+     missing or does not add up. */
+  function trackSampleRanges(bytes, stbl) {
+    if (!stbl) return null;
+    var from = stbl.start + stbl.header;
+    var stco = findBox(bytes, from, stbl.end, ['stco']);
+    var co64 = stco ? null : findBox(bytes, from, stbl.end, ['co64']);
+    var stsc = findBox(bytes, from, stbl.end, ['stsc']);
+    var stsz = findBox(bytes, from, stbl.end, ['stsz']);
+    var chunks = stco || co64;
+    if (!chunks || !stsc || !stsz) return null;
+    var cp = chunks.start + chunks.header;
+    var width = co64 ? 8 : 4;
+    if (cp + 8 > chunks.end) return null;
+    var chunkCount = Math.min(u32be(bytes, cp + 4), Math.floor((chunks.end - (cp + 8)) / width));
+    var sp = stsc.start + stsc.header;
+    if (sp + 8 > stsc.end) return null;
+    var runs = Math.min(u32be(bytes, sp + 4), Math.floor((stsc.end - (sp + 8)) / 12));
+    var zp = stsz.start + stsz.header;
+    if (zp + 12 > stsz.end) return null;
+    var uniform = u32be(bytes, zp + 4);
+    var sampleCount = u32be(bytes, zp + 8);
+    if (!uniform) sampleCount = Math.min(sampleCount, Math.floor((stsz.end - (zp + 12)) / 4));
+    if (chunkCount > 5000000 || sampleCount > 50000000) return null;
+    var ranges = [];
+    var run = 0;
+    var sample = 0;
+    for (var c = 1; c <= chunkCount; c++) {
+      while (run + 1 < runs && u32be(bytes, sp + 8 + (run + 1) * 12) <= c) run++;
+      if (!runs || u32be(bytes, sp + 8 + run * 12) > c) return null;
+      var per = u32be(bytes, sp + 8 + run * 12 + 4);
+      var size = 0;
+      for (var n = 0; n < per && sample < sampleCount; n++, sample++) size += uniform || u32be(bytes, zp + 12 + sample * 4);
+      var at = cp + 8 + (c - 1) * width;
+      var offset = co64 ? u64be(bytes, at) : u32be(bytes, at);
+      if (size) ranges.push([offset, offset + size]);
+    }
+    return ranges;
   }
 
   function zeroTimes(copy) {
@@ -429,7 +751,46 @@
     /* Offset-sensitive files are scrubbed in place: each metadata box becomes a
        free box of the same size, so every stored offset stays true. */
     var inPlace = hasOffsetSensitiveBox(bytes, 0, bytes.length, 0);
+    /* Timed metadata tracks go, and so does what they recorded: the track's
+       samples are overwritten with zeros where they sit, so nothing moves. */
+    var tracks = qtTracks(bytes);
+    var dropTrak = {};
+    var dropIds = {};
+    var trackNotes = [];
+    var mdats = parseBoxes(bytes, 0, bytes.length).filter(function (b) { return b.type === 'mdat'; });
+    function insideMdat(range) {
+      for (var m = 0; m < mdats.length; m++) if (range[0] >= mdats[m].start + mdats[m].header && range[1] <= mdats[m].end) return true;
+      return false;
+    }
+    var copied = false;
+    for (var tk = 0; tk < tracks.length; tk++) {
+      if (!tracks[tk].timedMeta) continue;
+      dropTrak[tracks[tk].box.start] = 1;
+      if (tracks[tk].id) dropIds[tracks[tk].id] = 1;
+      var ranges = inPlace ? null : trackSampleRanges(bytes, tracks[tk].stbl);
+      var label = 'timed metadata track ' + tracks[tk].id + ' (' + asciiText(tracks[tk].handler) + (tracks[tk].sample ? ', ' + asciiText(tracks[tk].sample) : '') + ')';
+      if (ranges && ranges.every(insideMdat)) {
+        if (!copied) { bytes = bytes.slice(); copied = true; }
+        for (var rz = 0; rz < ranges.length; rz++) bytes.fill(0, ranges[rz][0], ranges[rz][1]);
+        trackNotes.push('Removed ' + label + ' and overwrote its ' + ranges.length + ' block' + (ranges.length === 1 ? '' : 's') + ' of recorded data with zeros.');
+      } else {
+        trackNotes.push('Removed ' + label + ' from the track list. Its recorded data could not be located, so it is still in the file where no player reads it. Re-encode the video to be rid of it.');
+      }
+    }
+    /* A reference from a track that stays to one that goes would point at nothing. */
+    var dropRef = {};
+    for (var tr = 0; tr < tracks.length; tr++) {
+      if (dropTrak[tracks[tr].box.start]) continue;
+      var tref = findBox(bytes, tracks[tr].box.start + tracks[tr].box.header, tracks[tr].box.end, ['tref']);
+      if (!tref) continue;
+      var refs = parseBoxes(bytes, tref.start + tref.header, tref.end);
+      for (var rf = 0; rf < refs.length; rf++) {
+        for (var q = refs[rf].start + refs[rf].header; q + 4 <= refs[rf].end; q += 4) if (dropIds[u32be(bytes, q)]) dropRef[refs[rf].start] = 1;
+      }
+    }
     function shouldDrop(box) {
+      if (dropTrak[box.start] && box.type === 'trak') return true;
+      if (dropRef[box.start]) return true;
       if (box.type === 'udta' || box.type === 'XMP_' || box.type === 'xml ') return true;
       if (box.type === 'uuid' && (isXmpUuid(bytes, box) || indexOfBytes(bytes.subarray(box.start, box.end), fromLatin1('<?xpacket')) >= 0)) return true;
       if (box.type === 'meta' && metaIsMetadata(bytes, box)) return true;
@@ -447,7 +808,7 @@
           removed++;
           if (inPlace) parts.push(freeBox(b.end - b.start, b.header));
           else dropped.push([b.start, b.end]);
-        } else if (MP4_CONTAINERS[b.type] || b.type === 'meta') {
+        } else if (MP4_CONTAINERS[b.type] || b.type === 'meta' || b.type === 'tref') {
           var childStart = b.type === 'meta' ? metaChildStart(bytes, b) : b.start + b.header;
           var inner = rebuildRange(childStart, b.end);
           /* Keep the header the size it was (8 bytes, or 16 with a 64-bit size).
@@ -512,8 +873,10 @@
     if (removed && inPlace) notes.push('Overwrote ' + removed + ' metadata box(es) (user data, iTunes meta, and/or XMP uuid) with free space of the same size. This file stores offsets this tool does not rewrite (fragments, indexes, or encryption data), so nothing was moved.');
     else if (removed) notes.push('Removed ' + removed + ' metadata box(es) (user data, iTunes meta, and/or XMP uuid) and rewrote chunk offsets.');
     else notes.push('No udta, iTunes meta, or XMP uuid boxes were present.');
+    notes.push.apply(notes, trackNotes);
+    for (var tx = 0; tx < tracks.length; tx++) if (tracks[tx].text) notes.push('Left text track ' + tracks[tx].id + ' in place. Subtitles are part of the video, but some drones and dash cameras write GPS there.');
     notes.push('Creation and modification times in mvhd, tkhd, and mdhd were set to zero.');
-    notes.push('MP4, MOV, and M4A handling is best effort. Timed metadata stored as media samples can remain. This result is not a certification.');
+    notes.push('MP4, MOV, and M4A handling is best effort. This result is not a certification.');
     return okResult(format, 'best-effort', out, notes, true);
   }
 
@@ -686,7 +1049,62 @@
     if (!notes.length) notes.push('No ID3 or APE tag was present.');
     var out = bytes.slice(start, end);
     if (!out.length) throw new Error('Stripping the tags left no audio frames. The file was not modified.');
+    /* An ID3 tag can sit in front of FLAC, AAC, or anything else. Taking the
+       tag off such a file and calling the rest clean left that format's own
+       tags (artist, title) in place under a "No metadata detected" result. */
+    if (!hasMpegAudio(out)) throw new Error('What follows the ID3 tag is not MPEG audio (it may be FLAC, AAC, or another format with its own tags). The file was not modified.');
     return okResult('mp3', 'full', out, notes, false);
+  }
+
+  var MPEG_KBPS_V1 = {
+    1: [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448],
+    2: [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
+    3: [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+  };
+  var MPEG_KBPS_V2 = {
+    1: [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],
+    2: [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+    3: [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+  };
+  var MPEG_RATES = { 3: [44100, 48000, 32000], 2: [22050, 24000, 16000], 0: [11025, 12000, 8000] };
+
+  /* Length in bytes of the MPEG audio frame at this offset, or 0 when the
+     four bytes there are not a frame header. */
+  function mpegFrameLength(b, o) {
+    if (o < 0 || o + 4 > b.length || b[o] !== 0xff || (b[o + 1] & 0xe0) !== 0xe0) return 0;
+    var ver = (b[o + 1] >> 3) & 3;
+    var layerBits = (b[o + 1] >> 1) & 3;
+    var br = (b[o + 2] >> 4) & 15;
+    var sr = (b[o + 2] >> 2) & 3;
+    var pad = (b[o + 2] >> 1) & 1;
+    if (ver === 1 || layerBits === 0 || br === 0 || br === 15 || sr === 3) return 0;
+    var layer = 4 - layerBits;
+    var kbps = (ver === 3 ? MPEG_KBPS_V1 : MPEG_KBPS_V2)[layer][br];
+    var rate = MPEG_RATES[ver][sr];
+    if (layer === 1) return (Math.floor(12000 * kbps / rate) + pad) * 4;
+    return Math.floor((layer === 3 && ver !== 3 ? 72000 : 144000) * kbps / rate) + pad;
+  }
+
+  /* True when a run of frames starts near the front: three in a row, or
+     frames up to the end of a file too short to hold three. One matching
+     header is not enough, since any compressed data has byte pairs that look
+     like one. Junk before the first frame is common, so a window is searched. */
+  function hasMpegAudio(bytes) {
+    var limit = Math.min(bytes.length - 4, 128 * 1024);
+    for (var i = 0; i <= limit; i++) {
+      if (bytes[i] !== 0xff) continue;
+      var at = i;
+      var frames = 0;
+      while (frames < 3) {
+        var len = mpegFrameLength(bytes, at);
+        if (!len) break;
+        frames++;
+        at += len;
+        if (at + 4 > bytes.length) return true;
+      }
+      if (frames >= 3) return true;
+    }
+    return false;
   }
 
   function looksLikeMp3(bytes) {
@@ -773,41 +1191,45 @@
     for (var i = 0; i < entries.length; i++) {
       var nameBytes = enc.encode(entries[i].name);
       var data = entries[i].data;
+      /* An entry may bring its own deflate stream (see deflateEntries). */
+      var body = entries[i].deflated || data;
+      var method = entries[i].deflated ? 8 : 0;
       var crc = crc32(data);
       /* Bit 11 says the name is UTF-8. Without it, readers decode non-ASCII
          names as CP437 and show the wrong characters. */
       var gp = 0;
       for (var nb = 0; nb < nameBytes.length; nb++) if (nameBytes[nb] > 127) { gp = 0x0800; break; }
       if (nameBytes.length > 0xffff) throw new Error('A file name is too long for a ZIP.');
-      if (data.length > 0xfffffffe || offset + 30 + nameBytes.length + data.length > 0xfffffffe) throw new Error('The files are too large for one ZIP (4 GB limit).');
+      if (data.length > 0xfffffffe || offset + 30 + nameBytes.length + body.length > 0xfffffffe) throw new Error('The files are too large for one ZIP (4 GB limit).');
       var local = new Uint8Array(30 + nameBytes.length);
       var dv = new DataView(local.buffer);
       dv.setUint32(0, 0x04034b50, true);
       dv.setUint16(4, 20, true);
       dv.setUint16(6, gp, true);
-      dv.setUint16(8, 0, true);
+      dv.setUint16(8, method, true);
       dv.setUint16(12, DOS_DATE, true);
       dv.setUint32(14, crc, true);
-      dv.setUint32(18, data.length, true);
+      dv.setUint32(18, body.length, true);
       dv.setUint32(22, data.length, true);
       dv.setUint16(26, nameBytes.length, true);
       local.set(nameBytes, 30);
-      parts.push(local, data);
+      parts.push(local, body);
       var c = new Uint8Array(46 + nameBytes.length);
       var cv = new DataView(c.buffer);
       cv.setUint32(0, 0x02014b50, true);
       cv.setUint16(4, 20, true);
       cv.setUint16(6, 20, true);
       cv.setUint16(8, gp, true);
+      cv.setUint16(10, method, true);
       cv.setUint16(14, DOS_DATE, true);
       cv.setUint32(16, crc, true);
-      cv.setUint32(20, data.length, true);
+      cv.setUint32(20, body.length, true);
       cv.setUint32(24, data.length, true);
       cv.setUint16(28, nameBytes.length, true);
       cv.setUint32(42, offset, true);
       c.set(nameBytes, 46);
       central.push(c);
-      offset += local.length + data.length;
+      offset += local.length + body.length;
     }
     var cdSize = 0;
     for (var k = 0; k < central.length; k++) cdSize += central[k].length;
@@ -821,6 +1243,33 @@
     return concat(parts.concat(central, [eocd]));
   }
 
+  /* Office and OpenDocument parts are XML and compress to a fraction of their
+     size. Written stored, a stripped document came out several times larger
+     than the file that went in. The mimetype entry of an OpenDocument file has
+     to stay stored. Without CompressionStream the entries are left as they are. */
+  async function deflateEntries(entries) {
+    if (typeof CompressionStream !== 'function') return entries;
+    var out = [];
+    for (var i = 0; i < entries.length; i++) {
+      var e = entries[i];
+      var packed = null;
+      if (e.name !== 'mimetype' && e.data.length > 64) {
+        try {
+          var reader = new Blob([e.data]).stream().pipeThrough(new CompressionStream('deflate-raw')).getReader();
+          var parts = [];
+          for (;;) {
+            var step = await reader.read();
+            if (step.done) break;
+            parts.push(step.value);
+          }
+          packed = concat(parts);
+        } catch (err) { return entries; }
+      }
+      out.push(packed && packed.length < e.data.length ? { name: e.name, data: e.data, deflated: packed } : e);
+    }
+    return out;
+  }
+
   var EMPTY_ODF_META = fromLatin1(
     '<?xml version="1.0" encoding="UTF-8"?>\n' +
     '<office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/" office:version="1.2"><office:meta/></office:document-meta>\n'
@@ -831,25 +1280,179 @@
      lists of PowerPoint and Excel, and the local folder path Excel records
      (which usually contains the Windows user name). Values are blanked, not
      removed, so every index and reference in the document still resolves. */
+  /* Rules marked attr change attributes, so they run on tags only. Run on the
+     whole part, they also rewrote the document's own words: a sentence such as
+     userName="admin" in a report lost its value. */
   var OFFICE_SCRUB = [
-    { re: /\b((?:[A-Za-z0-9]+:)?(?:author|initials|userId|userName|lastModifiedBy|refreshedBy))=(?:"[^"]*"|'[^']*')/g, to: '$1=""' },
+    { attr: true, re: /\b((?:[A-Za-z0-9]+:)?(?:author|initials|userId|userName|lastModifiedBy|refreshedBy))=(?:"[^"]*"|'[^']*')/g, to: '$1=""' },
     /* Revision and comment timestamps, and the revision save ids Word uses to
        tell editing sessions apart. All are optional attributes. */
-    { file: /^word\//i, re: /\s+w(?:16du)?:date(?:Utc)?=(?:"[^"]*"|'[^']*')/g, to: '' },
-    { file: /^word\//i, re: /\s+w:rsid[A-Za-z]*=(?:"[^"]*"|'[^']*')/g, to: '' },
+    { attr: true, file: /^word\//i, re: /\s+w(?:16du)?:date(?:Utc)?=(?:"[^"]*"|'[^']*')/g, to: '' },
+    { attr: true, file: /^word\//i, re: /\s+w:rsid[A-Za-z]*=(?:"[^"]*"|'[^']*')/g, to: '' },
     { file: /^word\/settings\.xml$/i, re: /<w:rsids\b[^>]*>[\s\S]*?<\/w:rsids>/g, to: '' },
+    /* A fixed id Word and Excel give a document when it is first saved. Every
+       copy carries it, so it links a stripped copy to the original. */
+    { file: /^word\/settings\.xml$/i, re: /<w1[45]:docId\b[^>]*?(?:\/>|>\s*<\/w1[45]:docId>)/g, to: '' },
+    { file: /^xl\/workbook\.xml$/i, re: /<xr:revisionPtr\b[^>]*?(?:\/>|>\s*<\/xr:revisionPtr>)/g, to: '' },
     /* The attached template and the mail merge source are stored as paths on
        the author's machine. */
     { file: /^word\/settings\.xml$/i, re: /<w:attachedTemplate\b[^>]*?(?:\/>|>\s*<\/w:attachedTemplate>)/g, to: '' },
     { file: /^word\/settings\.xml$/i, re: /<w:mailMerge\b[^>]*>[\s\S]*?<\/w:mailMerge>/g, to: '' },
-    { file: /\.rels$/i, re: /<Relationship\b[^>]*\/(?:attachedTemplate|mailMergeSource|mailMergeHeaderSource|thumbnail)"[^>]*?(?:\/>|>\s*<\/Relationship>)/g, to: '' },
-    { file: /(?:commentAuthors|(?:^|\/)authors)\.xml$/i, re: /\b(name)=(?:"[^"]*"|'[^']*')/g, to: '$1=""' },
-    { file: /revisions\/userNames\.xml$/i, re: /\b(name)=(?:"[^"]*"|'[^']*')/g, to: '$1=""' },
-    { file: /persons\/[^\/]*\.xml$/i, re: /\b(displayName)=(?:"[^"]*"|'[^']*')/g, to: '$1=""' },
+    { file: /\.rels$/i, re: /<Relationship\b[^>]*\/(?:attachedTemplate|mailMergeSource|mailMergeHeaderSource|thumbnail|changesInfo|revisionInfo)"[^>]*?(?:\/>|>\s*<\/Relationship>)/g, to: '' },
+    { attr: true, file: /(?:commentAuthors|(?:^|\/)authors)\.xml$/i, re: /\b(name)=(?:"[^"]*"|'[^']*')/g, to: '$1=""' },
+    { attr: true, file: /revisions\/userNames\.xml$/i, re: /\b(name)=(?:"[^"]*"|'[^']*')/g, to: '$1=""' },
+    { attr: true, file: /persons\/[^\/]*\.xml$/i, re: /\b(displayName)=(?:"[^"]*"|'[^']*')/g, to: '$1=""' },
     { file: /comments?\d*\.xml$/i, re: /(<(?:[A-Za-z0-9]+:)?author(?:\s[^<>]*)?>)[^<]*(<\/(?:[A-Za-z0-9]+:)?author>)/g, to: '$1$2' },
     { re: /<mc:AlternateContent\b[^>]*>\s*<mc:Choice\b[^>]*>\s*<x15ac:absPath\b[^>]*\/>\s*<\/mc:Choice>\s*<\/mc:AlternateContent>/g, to: '' },
     { re: /(<x15ac:absPath\b[^>]*\burl=)(?:"[^"]*"|'[^']*')/g, to: '$1""' }
   ];
+  /* An element tag, with quoted attribute values read as a unit. Comments,
+     declarations, and closing tags are not matched. */
+  var XML_TAG = /<(?![!?\/])(?:[^<>"']|"[^"]*"|'[^']*')*>/g;
+  /* PowerPoint keeps a change log with each editor's name, account id, and
+     save times in these parts. Nothing in the deck refers to them. */
+  function isChangeHistoryPart(name) {
+    return /^ppt\/(?:changesInfos\/|revisionInfo\.xml$)/i.test(name);
+  }
+  /* ---- clean-up the caller can ask for ----
+     These change what the document says or shows, so none of them runs
+     unless it is asked for. */
+
+  var TAG_REST = '(?:[^<>"\']|"[^"]*"|\'[^\']*\')*>';
+
+  /* The element that starts at this tag: through its closing tag, or just
+     the tag when it closes itself. Elements of these kinds do not nest. */
+  function elementEnd(text, at, tagEnd, name) {
+    if (text.charAt(tagEnd - 2) === '/') return tagEnd;
+    var close = text.indexOf('</' + name + '>', tagEnd);
+    return close < 0 ? -1 : close + name.length + 3;
+  }
+
+  /* The table row around a position, with rows of nested tables counted. */
+  function enclosingRow(text, at) {
+    var start = at;
+    for (;;) {
+      start = text.lastIndexOf('<w:tr', start - 1);
+      if (start < 0) return null;
+      var c = text.charAt(start + 5);
+      if (c === '>' || c === ' ') break;
+    }
+    var re = /<w:tr(?=[\s>])|<\/w:tr>/g;
+    re.lastIndex = start + 1;
+    var depth = 1;
+    var m;
+    while ((m = re.exec(text))) {
+      depth += m[0].charAt(1) === '/' ? -1 : 1;
+      if (!depth) return [start, m.index + m[0].length];
+    }
+    return null;
+  }
+
+  /* Accept every tracked change in a Word part: inserted text stays, deleted
+     text goes, moved text stays where it was moved to, and formatting
+     changes keep the new formatting. */
+  function acceptWordChanges(text) {
+    var m;
+    /* A deleted table row is marked inside the row's own properties. */
+    var rowMark = /<w:trPr>(?:(?!<\/w:trPr>)[\s\S])*?<w:del(?=[\s\/>])/g;
+    while ((m = rowMark.exec(text))) {
+      var row = enclosingRow(text, m.index);
+      if (!row) break;
+      text = text.slice(0, row[0]) + text.slice(row[1]);
+      rowMark.lastIndex = row[0];
+    }
+    var out = '';
+    var from = 0;
+    var tag = new RegExp('<(\\/?)w:(del|ins|moveFrom|moveTo|rPrChange|pPrChange|sectPrChange|tblPrChange|tblGridChange|tcPrChange|trPrChange|tblPrExChange|numberingChange)(?=[\\s>\\/])' + TAG_REST, 'g');
+    while ((m = tag.exec(text))) {
+      var end = m.index + m[0].length;
+      var name = m[2];
+      if (!m[1] && name !== 'ins' && name !== 'moveTo') {
+        /* Deleted text, the place text was moved from, and the record of the
+           old formatting: the whole element goes. */
+        end = elementEnd(text, m.index, end, 'w:' + name);
+        if (end < 0) break;
+      }
+      out += text.slice(from, m.index);
+      from = end;
+      tag.lastIndex = end;
+    }
+    out += text.slice(from);
+    return out.replace(/<w:(?:moveFromRangeStart|moveFromRangeEnd|moveToRangeStart|moveToRangeEnd|customXml(?:Ins|Del|MoveFrom|MoveTo)Range(?:Start|End)|cellIns)\b[^>]*\/>/g, '');
+  }
+
+  function removeWordCommentMarks(text) {
+    return text
+      .replace(/<w:r(?=[\s>])[^>]*>\s*(?:<w:rPr>(?:(?!<\/w:rPr>)[\s\S])*<\/w:rPr>\s*)?<w:commentReference\b[^>]*\/>\s*<\/w:r>/g, '')
+      .replace(/<w:(?:commentRangeStart|commentRangeEnd|commentReference)\b[^>]*\/>/g, '');
+  }
+
+  /* Parts that hold nothing but comments, their authors, or the change log. */
+  function isCommentPart(name) {
+    return /^word\/(?:comments|commentsExtended|commentsIds|commentsExtensible|people)\.xml$/i.test(name) ||
+      /^ppt\/(?:comments\/.+|commentAuthors\.xml|authors\.xml)$/i.test(name) ||
+      /^xl\/(?:comments\d*\.xml|threadedComments\/.+|persons\/.+)$/i.test(name);
+  }
+  function isChangeLogPart(name) { return /^xl\/revisions\//i.test(name); }
+  function isCustomXmlPart(name) { return /^customXml\//i.test(name); }
+
+  /* Parts are also found by what the package says they are, since a writer
+     is free to name them as it likes: every part a relationship of one of
+     these kinds points at. */
+  var COMMENT_RELS = /\/(?:comments|commentsExtended|commentsIds|commentsExtensible|people|commentAuthors|authors|threadedComment|person)$/;
+  var CUSTOM_XML_RELS = /\/(?:customXml|customXmlProps)$/;
+  var CHANGE_LOG_RELS = /\/(?:revisionHeaders|revisionLog|usernames)$/;
+  function partsByRelType(entries, typeRe) {
+    var found = {};
+    var dec = new TextDecoder('utf-8', { fatal: false });
+    for (var r = 0; r < entries.length; r++) {
+      if (!/\.rels$/i.test(entries[r].name)) continue;
+      var source = entries[r].name === '_rels/.rels' ? '' : relsSource(entries[r].name);
+      if (source == null) continue;
+      var tagRe = /<Relationship\b[^>]*>/g;
+      var text = dec.decode(entries[r].data);
+      var tm;
+      while ((tm = tagRe.exec(text))) {
+        var type = /\bType="([^"]+)"/.exec(tm[0]);
+        var target = /\bTarget="([^"]+)"/.exec(tm[0]);
+        if (!type || !target || /TargetMode="External"/.test(tm[0]) || !typeRe.test(type[1])) continue;
+        found[resolvePart(source, target[1])] = 1;
+      }
+    }
+    return found;
+  }
+
+  /* Excel draws each note as a shape in a VML part. A part that holds only
+     note shapes goes with the notes. One that also holds form controls stays. */
+  function planNoteShapes(entries, plan) {
+    var byName = {};
+    for (var i = 0; i < entries.length; i++) byName[entries[i].name] = entries[i];
+    var dec = new TextDecoder('utf-8', { fatal: false });
+    for (var r = 0; r < entries.length; r++) {
+      var relsName = entries[r].name;
+      if (!/^xl\/worksheets\/_rels\/[^\/]+\.rels$/i.test(relsName)) continue;
+      var source = relsSource(relsName);
+      if (!source || !byName[source]) continue;
+      var tagRe = /<Relationship\b[^>]*>/g;
+      var relText = dec.decode(entries[r].data);
+      var tm;
+      while ((tm = tagRe.exec(relText))) {
+        if (!/Type="[^"]*\/vmlDrawing"/.test(tm[0])) continue;
+        var idm = /\bId="([^"]+)"/.exec(tm[0]);
+        var tgm = /\bTarget="([^"]+)"/.exec(tm[0]);
+        if (!idm || !tgm) continue;
+        var part = resolvePart(source, tgm[1]);
+        if (!byName[part]) continue;
+        var vml = dec.decode(byName[part].data);
+        var kinds = vml.match(/ObjectType="[^"]*"/g) || [];
+        if (!kinds.length || kinds.some(function (k) { return k !== 'ObjectType="Note"'; })) continue;
+        var text = plan.text[source] != null ? plan.text[source] : dec.decode(byName[source].data);
+        plan.text[source] = text.replace(new RegExp('<legacyDrawing\\b[^>]*\\b[A-Za-z0-9]+:id="' + escapeRe(idm[1]) + '"[^>]*?(?:\\/>|>\\s*<\\/legacyDrawing>)', 'g'), '');
+        plan.dropped[part] = 1;
+      }
+    }
+  }
+
   /* The same idea for OpenDocument: change-tracking and annotation authors
      live in content.xml and styles.xml, not in meta.xml. */
   var ODF_EPOCH = '1970-01-01T00:00:00';
@@ -972,36 +1575,42 @@
       }
       return items;
     }
+    /* Attributes are read from tags only, the same text the scrub rules
+       change. The document's own words are not attributes. */
+    var tags = (text.match(XML_TAG) || []).join('\n');
     var attr = /\b(?:[A-Za-z0-9]+:)?(author|initials|userId|userName|lastModifiedBy|refreshedBy)=(?:"([^"]+)"|'([^']+)')/g;
-    while ((m = attr.exec(text))) add(m[1], m[2] != null ? m[2] : m[3]);
+    while ((m = attr.exec(tags))) add(m[1], m[2] != null ? m[2] : m[3]);
     if (/^word\//i.test(name)) {
       var wd = /\sw(?:16du)?:date(?:Utc)?=(?:"([^"]+)"|'([^']+)')/g;
       var dates = 0;
-      while ((m = wd.exec(text)) && dates++ < 5) add('revision date', m[1] != null ? m[1] : m[2]);
-      if (/\sw:rsid[A-Za-z]*=|<w:rsids\b/.test(text)) add('rsid', 'Revision save identifiers');
+      while ((m = wd.exec(tags)) && dates++ < 5) add('revision date', m[1] != null ? m[1] : m[2]);
+      if (/\sw:rsid[A-Za-z]*=|<w:rsids\b/.test(tags)) add('rsid', 'Revision save identifiers');
+      if (/<w1[45]:docId\b/.test(tags)) add('Document id', 'A fixed identifier that links copies of this document');
       if (/<w:attachedTemplate\b/.test(text)) add('attachedTemplate', 'Attached template reference');
       if (/<w:mailMerge\b/.test(text)) add('mailMerge', 'Mail merge data source settings');
-      if (/<w:(?:ins|del|moveFrom|moveTo)\b/.test(text)) add('Tracked changes', 'Tracked insertions or deletions are still in the document, including any deleted text. Accept or reject them in Word.');
+      if (/<w:(?:ins|del|moveFrom|moveTo|cellIns|cellDel|cellMerge)\b/.test(text)) add('Tracked changes', 'Tracked insertions or deletions are still in the document, including any deleted text. Accept or reject them in Word.');
     }
+    if (/^xl\/workbook\.xml$/i.test(name) && /<xr:revisionPtr\b/.test(tags)) add('Document id', 'A fixed identifier that links copies of this workbook');
     if (/(?:^|\/)connections\.xml$/i.test(name)) {
       var cn = /\b(connection|sourceFile|odcFile|url)=(?:"([^"]+)"|'([^']+)')/g;
-      while ((m = cn.exec(text))) add('Data connection', m[2] != null ? m[2] : m[3]);
+      while ((m = cn.exec(tags))) add('Data connection', m[2] != null ? m[2] : m[3]);
     }
     addLocalPaths(text, add);
-    if (/(?:commentAuthors|(?:^|\/)authors|revisions\/userNames)\.xml$/i.test(name)) {
+    if (/(?:commentAuthors|(?:^|\/)authors|revisions\/userNames)\.xml$/i.test(name) || isChangeHistoryPart(name)) {
       var nm = /\bname=(?:"([^"]+)"|'([^']+)')/g;
-      while ((m = nm.exec(text))) add('author', m[1] != null ? m[1] : m[2]);
+      while ((m = nm.exec(tags))) add('author', m[1] != null ? m[1] : m[2]);
     }
+    if (isChangeHistoryPart(name)) add('Change history', 'Editing history with editor names, account ids, and save times');
     if (/persons\/[^\/]*\.xml$/i.test(name)) {
       var dn = /\bdisplayName=(?:"([^"]+)"|'([^']+)')/g;
-      while ((m = dn.exec(text))) add('author', m[1] != null ? m[1] : m[2]);
+      while ((m = dn.exec(tags))) add('author', m[1] != null ? m[1] : m[2]);
     }
     if (/comments?\d*\.xml$/i.test(name)) {
       var au = /<(?:[A-Za-z0-9]+:)?author(?:\s[^<>]*)?>([^<]+)</g;
       while ((m = au.exec(text))) add('author', m[1]);
     }
     var ap = /<x15ac:absPath\b[^>]*\burl=(?:"([^"]+)"|'([^']+)')/g;
-    while ((m = ap.exec(text))) add('absPath', m[1] != null ? m[1] : m[2]);
+    while ((m = ap.exec(tags))) add('absPath', m[1] != null ? m[1] : m[2]);
     return items;
   }
 
@@ -1017,10 +1626,22 @@
     var orig = new TextDecoder('utf-8', { fatal: false }).decode(data);
     var text = plan && plan.text[name] != null ? plan.text[name] : orig;
     var notes = [];
-    if (text !== orig) notes.push('Removed the printer settings reference in ' + name);
+    if (text !== orig) notes.push('Removed a reference to a removed part in ' + name);
     if (plan && name === '[Content_Types].xml') {
       for (var gone in plan.dropped) {
         text = text.replace(new RegExp('<Override\\b[^>]*PartName="/' + escapeRe(gone) + '"[^>]*?(?:\\/>|>\\s*<\\/Override>)', 'g'), '');
+      }
+    }
+    if (plan && /\.rels$/i.test(name)) {
+      /* A relationship left pointing at a removed part makes Office report
+         the file as damaged, so every one that does is taken out. */
+      var relSource = name === '_rels/.rels' ? '' : relsSource(name);
+      if (relSource != null) {
+        text = text.replace(/<Relationship\b[^>]*?(?:\/>|>\s*<\/Relationship>)/g, function (rel) {
+          if (/TargetMode="External"/.test(rel)) return rel;
+          var target = /\bTarget="([^"]+)"/.exec(rel);
+          return target && plan.dropped[resolvePart(relSource, target[1])] ? '' : rel;
+        });
       }
     }
     if (plan && plan.relIds[name]) {
@@ -1039,10 +1660,17 @@
     }
     if (/\.(xml|rels|vml)$/i.test(name)) {
       var next = text;
+      var attrRules = [];
       for (var r = 0; r < OFFICE_SCRUB.length; r++) {
         if (OFFICE_SCRUB[r].file && !OFFICE_SCRUB[r].file.test(name)) continue;
-        next = next.replace(OFFICE_SCRUB[r].re, OFFICE_SCRUB[r].to);
+        if (OFFICE_SCRUB[r].attr) attrRules.push(OFFICE_SCRUB[r]);
+        else next = next.replace(OFFICE_SCRUB[r].re, OFFICE_SCRUB[r].to);
       }
+      next = next.replace(XML_TAG, function (tag) {
+        if (tag.indexOf('=') < 0) return tag;
+        for (var a = 0; a < attrRules.length; a++) tag = tag.replace(attrRules[a].re, attrRules[a].to);
+        return tag;
+      });
       if (next !== text) notes.push('Cleared names, dates, and other identifying details in ' + name);
       text = next;
     }
@@ -1190,6 +1818,7 @@
         var xml = new TextDecoder('utf-8', { fatal: false }).decode(e.data);
         items.push.apply(items, officeIdentityItems(e.name, xml, kind.label, odf));
       }
+      if (odf && /^thumbnails\//.test(lower) && e.data.length) items.push(item('Thumbnail', 'Preview image of the first page', kind.label, e.name));
       if (!odf) {
         if (/^docprops\/thumbnail\.[a-z0-9]+$/.test(lower)) items.push(item('Thumbnail', 'Preview image of the first page', kind.label, e.name));
         if (/(?:^|\/)printersettings\/[^\/]+$/.test(lower)) items.push(item('Printer settings', 'Printer and driver settings (' + e.data.length + ' bytes)', kind.label, e.name));
@@ -1210,6 +1839,14 @@
           items.push(sub.items[s]);
         }
       } else {
+        /* The byte-signature check reads each part as it is stored in the
+           package once unpacked. Run on the package itself it sees only
+           compressed data, and a marker left in a part went unnoticed. */
+        var marks = P.safetyScan(e.data);
+        for (var sm = 0; sm < marks.length; sm++) {
+          marks[sm].source = e.name + ' → ' + marks[sm].source;
+          items.push(marks[sm]);
+        }
         var opaque = opaquePart(e.name, e.data);
         if (opaque === 'macros') items.push(item('Macros', 'Macro code can hold names and paths from the author\'s machine. It is left in place. Save the file without macros in Office if they are not needed.', kind.label, e.name));
         if (opaque === 'object') items.push(item('Embedded object', 'An embedded object keeps its own author and path fields. It is left in place. Remove it in Office, or paste it as a picture.', kind.label, e.name));
@@ -1218,7 +1855,8 @@
     return items;
   }
 
-  async function stripOffice(bytes, kind, depth) {
+  async function stripOffice(bytes, kind, depth, opt) {
+    opt = opt || stripOptions();
     var entries = await readZip(bytes);
     var notes = [];
     var kept = [];
@@ -1236,24 +1874,72 @@
     }
     var plan = null;
     var signed = false;
+    var cleaned = { comments: false, changes: false, customXml: false };
     if (!odf) {
       plan = planPrinterRemoval(entries);
       plan.dropped = {};
+      var byRel = {
+        comments: opt.removeComments ? partsByRelType(entries, COMMENT_RELS) : {},
+        changes: opt.acceptChanges ? partsByRelType(entries, CHANGE_LOG_RELS) : {},
+        customXml: opt.removeCustomXml ? partsByRelType(entries, CUSTOM_XML_RELS) : {}
+      };
       for (var pp in plan.parts) plan.dropped[pp] = 1;
       for (var t = 0; t < entries.length; t++) {
         if (props[entries[t].name] || /^docprops\/thumbnail\.[a-z0-9]+$/i.test(entries[t].name)) plan.dropped[entries[t].name] = 1;
         if (isSignaturePart(entries[t].name, false)) plan.dropped[entries[t].name] = 1;
+        if (isChangeHistoryPart(entries[t].name)) plan.dropped[entries[t].name] = 1;
+        if (opt.removeComments && (isCommentPart(entries[t].name) || byRel.comments[entries[t].name])) { plan.dropped[entries[t].name] = 1; cleaned.comments = true; }
+        if (opt.acceptChanges && (isChangeLogPart(entries[t].name) || byRel.changes[entries[t].name])) { plan.dropped[entries[t].name] = 1; cleaned.changes = true; }
+        if (opt.removeCustomXml && (isCustomXmlPart(entries[t].name) || byRel.customXml[entries[t].name])) { plan.dropped[entries[t].name] = 1; cleaned.customXml = true; }
       }
+      /* The relationships of a removed part go with it. */
+      for (var rr = 0; rr < entries.length; rr++) {
+        var owner = relsSource(entries[rr].name);
+        if (owner && plan.dropped[owner]) plan.dropped[entries[rr].name] = 1;
+      }
+      if (opt.removeComments) planNoteShapes(entries, plan);
     }
     for (var i = 0; i < entries.length; i++) {
       var e = entries[i];
       var lower = e.name.toLowerCase();
-      if ((plan && plan.dropped[e.name]) || (odf && isSignaturePart(e.name, true))) {
+      if ((plan && plan.dropped[e.name]) || (odf && isSignaturePart(e.name, true)) || (odf && /^Thumbnails\//i.test(e.name))) {
         if (isSignaturePart(e.name, odf)) signed = true;
         notes.push('Removed ' + e.name);
         continue;
       }
       var data = e.data;
+      if (odf && e.name === 'META-INF/manifest.xml') {
+        var manText = new TextDecoder('utf-8', { fatal: false }).decode(data);
+        var manNext = manText.replace(/<manifest:file-entry\b[^>]*manifest:full-path="Thumbnails\/[^"]*"[^>]*?(?:\/>|>\s*<\/manifest:file-entry>)\s*/g, '');
+        if (manNext !== manText) data = new TextEncoder().encode(manNext);
+      }
+      if (odf && (opt.acceptChanges || opt.removeComments) && /(?:^|\/)(?:content|styles)\.xml$/.test(lower)) {
+        var odText = new TextDecoder('utf-8', { fatal: false }).decode(data);
+        var odNext = odText;
+        if (opt.acceptChanges) {
+          odNext = odNext.replace(/<(text|table):tracked-changes\b[^>]*>[\s\S]*?<\/\1:tracked-changes>/g, '')
+            .replace(/<text:change(?:-start|-end)?\b[^>]*\/>/g, '');
+          if (odNext !== odText) cleaned.changes = true;
+        }
+        if (opt.removeComments) {
+          var odBefore = odNext;
+          odNext = odNext.replace(/<office:annotation\b[^>]*>[\s\S]*?<\/office:annotation>/g, '').replace(/<office:annotation-end\b[^>]*\/>/g, '');
+          if (odNext !== odBefore) cleaned.comments = true;
+        }
+        if (odNext !== odText) data = new TextEncoder().encode(odNext);
+      }
+      if (!odf && /^word\/[^\/]+\.xml$/i.test(e.name) && (opt.acceptChanges || opt.removeComments)) {
+        var wText = new TextDecoder('utf-8', { fatal: false }).decode(plan.text[e.name] != null ? new TextEncoder().encode(plan.text[e.name]) : data);
+        var wNext = wText;
+        if (opt.acceptChanges) { wNext = acceptWordChanges(wNext); if (wNext !== wText) cleaned.changes = true; }
+        if (opt.removeComments) { var wMid = wNext; wNext = removeWordCommentMarks(wNext); if (wNext !== wMid) cleaned.comments = true; }
+        if (wNext !== wText) plan.text[e.name] = wNext;
+      }
+      if (!odf && opt.removeComments && /^ppt\/slides\/[^\/]+\.xml$/i.test(e.name)) {
+        var sText = new TextDecoder('utf-8', { fatal: false }).decode(data);
+        var sNext = sText.replace(/<p:ext\b[^>]*>\s*<p188:commentRel\b[^>]*\/>\s*<\/p:ext>/g, '').replace(/<p:extLst>\s*<\/p:extLst>/g, '');
+        if (sNext !== sText) plan.text[e.name] = sNext;
+      }
       if (odf && /(?:^|\/)meta\.xml$/.test(lower)) {
         data = EMPTY_ODF_META;
         notes.push('Replaced ' + e.name + ' with an empty office:meta element.');
@@ -1293,7 +1979,7 @@
          best-effort support, keeps the package from being reported as clear. */
       var nested = await detect(data);
       if (nested.support === 'full' || nested.support === 'best-effort') {
-        var stripped = await stripLossless(data, depth + 1);
+        var stripped = await stripLossless(data, depth + 1, opt);
         if (stripped.ok) {
           data = stripped.bytes;
           notes.push('Stripped embedded ' + e.name + ' (' + nested.label + ')');
@@ -1316,8 +2002,11 @@
       });
     }
     if (signed) notes.push('Removed the digital signature. Rewriting the file breaks it, and it holds the signer\'s certificate.');
+    if (cleaned.changes) notes.push('Accepted the tracked changes, on request: inserted text was kept and deleted text was removed.');
+    if (cleaned.comments) notes.push('Removed the comments, on request.');
+    if (cleaned.customXml) notes.push('Removed the custom XML parts, on request.');
     if (!notes.length) notes.push('No document properties were found.');
-    return okResult(kind.format, 'full', writeZip(kept), notes, blocksClear);
+    return okResult(kind.format, 'full', writeZip(await deflateEntries(kept)), notes, blocksClear);
   }
 
   /* ------------------------------------------------------------------ PDF */
@@ -1613,8 +2302,14 @@
     var i = skipWs(bytes, pos + 4);
     var entries = [];
     while (i < bytes.length && !matchKw(bytes, i, 'trailer')) {
+      var sectionAt = i;
       var start = readPdfNumber(bytes, i); i = skipWs(bytes, start.end);
       var count = readPdfNumber(bytes, i); i = count.end;
+      /* Two numbers have to be here. Anything else used to leave the position
+         where it was, and the loop never ended. */
+      if (start.end === sectionAt || !(start.num >= 0) || !(count.num >= 0) || count.num * 20 > bytes.length - i + 20) {
+        throw new Error('PDF cross-reference table is damaged.');
+      }
       if (bytes[i] === 13) i++;
       if (bytes[i] === 10) i++;
       for (var n = 0; n < count.num; n++) {
@@ -1779,17 +2474,30 @@
     return { trailer: trailer, objects: objects, map: map };
   }
 
+  /* The header is written fresh: the version, then the usual line of four
+     high bytes that marks the file as binary. Copying the first two lines as
+     they were kept anything a writer had put there, such as a name in a
+     comment, under a "No metadata detected" result. */
   function pdfHeader(bytes) {
-    var i = 0;
-    while (i < bytes.length && bytes[i] !== 10 && bytes[i] !== 13) i++;
-    if (bytes[i] === 13) i++;
-    if (bytes[i] === 10) i++;
-    if (bytes[i] === 37) {
-      while (i < bytes.length && bytes[i] !== 10 && bytes[i] !== 13) i++;
-      if (bytes[i] === 13) i++;
-      if (bytes[i] === 10) i++;
+    var at = indexOfBytes(bytes.subarray(0, Math.min(bytes.length, 1024)), fromLatin1('%PDF-'));
+    var m = at < 0 ? null : /^%PDF-(\d\.\d)/.exec(ascii(bytes, at, 8));
+    return concat([fromLatin1('%PDF-' + (m ? m[1] : '1.7') + '\n%'), Uint8Array.of(0xe2, 0xe3, 0xcf, 0xd3, 10)]);
+  }
+  /* Readable text in the header: anything after the version on the first
+     line, and a comment line under it that is words, not the binary marker. */
+  function pdfHeaderText(bytes) {
+    var head = latin1(bytes.subarray(0, Math.min(bytes.length, 1024)));
+    var at = head.indexOf('%PDF-');
+    if (at < 0) return '';
+    var lines = head.slice(at).split(/\r\n|\r|\n/);
+    var found = [];
+    var first = lines[0].replace(/^%PDF-\d\.\d/, '').trim();
+    if (first) found.push(first);
+    for (var i = 1; i < lines.length - 1 && lines[i].charAt(0) === '%'; i++) {
+      var words = lines[i].slice(1).trim();
+      if (/[A-Za-z0-9]{3,}/.test(words) && !/^%EOF/.test(lines[i])) found.push(words);
     }
-    return bytes.slice(0, i);
+    return found.join(' ').replace(/[^\x20-\x7e]+/g, ' ').trim().slice(0, 200);
   }
 
   function filtersOf(dict) {
@@ -1942,6 +2650,58 @@
     return items;
   }
 
+  /* Comments inside an object: a percent sign outside a string, up to the end
+     of the line. limit keeps the walk out of stream data. Returns the comment
+     texts and the bytes without them (null when there are none). */
+  function pdfComments(raw, limit) {
+    var found = [];
+    var parts = [];
+    var from = 0;
+    var i = 0;
+    while (i < limit) {
+      var c = raw[i];
+      if (c === 40) {
+        var depth = 1;
+        i++;
+        while (i < limit && depth) {
+          if (raw[i] === 92) { i += 2; continue; }
+          if (raw[i] === 40) depth++;
+          else if (raw[i] === 41) depth--;
+          i++;
+        }
+        continue;
+      }
+      if (c === 60 && raw[i + 1] !== 60) {
+        while (i < limit && raw[i] !== 62) i++;
+        i++;
+        continue;
+      }
+      if (c === 60) { i += 2; continue; }
+      if (c === 37) {
+        var j = i;
+        while (j < limit && raw[j] !== 10 && raw[j] !== 13) j++;
+        found.push(latin1(raw.subarray(i + 1, j)).replace(/[^\x20-\x7e]+/g, ' ').trim());
+        parts.push(raw.subarray(from, i));
+        from = j;
+        i = j;
+        continue;
+      }
+      i++;
+    }
+    if (!found.length) return { found: found, clean: null };
+    parts.push(raw.subarray(from));
+    return { found: found, clean: concat(parts) };
+  }
+  function pdfObjectComments(obj) {
+    if (obj.raw) return pdfComments(obj.raw, obj.stream ? Math.max(0, Math.min(obj.raw.length, obj.streamStart - obj.start)) : obj.raw.length);
+    if (obj.value && obj.value.raw) return pdfComments(obj.value.raw, obj.value.raw.length);
+    return { found: [], clean: null };
+  }
+  function pdfCleanText(text) {
+    var c = pdfComments(fromLatin1(text), text.length);
+    return c.clean ? latin1(c.clean) : text;
+  }
+
   function pdfOmitKeys(dict, objects) {
     var keys = {};
     var any = false;
@@ -1976,6 +2736,12 @@
     var items = [];
     var MAX = 60;
     var infoRef = loaded.trailer.get('Info');
+    var noted = 0;
+    loaded.objects.forEach(function (obj, id) {
+      if (noted >= 10) return;
+      var said = pdfObjectComments(obj).found.filter(Boolean);
+      for (var c = 0; c < said.length && noted < 10; c++, noted++) items.push(item('Comment', said[c].slice(0, 200), 'PDF', 'PDF object ' + id));
+    });
     loaded.objects.forEach(function (obj, id) {
       if (items.length >= MAX || !obj.value || obj.value.type !== 'dict') return;
       if (infoRef && infoRef.type === 'ref' && id === infoRef.id) return;
@@ -2072,7 +2838,7 @@
          optional, so the dictionary is written again without them. */
       var omit = pdfOmitKeys(obj.value, objects);
       if (omit) {
-        var dictOut = emitDict(obj.value, omit.keys, obj.stream ? { Length: String(obj.stream.length) } : null);
+        var dictOut = pdfCleanText(emitDict(obj.value, omit.keys, obj.stream ? { Length: String(obj.stream.length) } : null));
         var objHead = obj.id + ' ' + (obj.gen || 0) + ' obj\n' + dictOut;
         replacement[id] = obj.stream
           ? concat([fromLatin1(objHead + '\nstream\n'), obj.stream, fromLatin1('\nendstream\nendobj\n')])
@@ -2104,7 +2870,7 @@
       if (stripped.length === pic.data.length) continue;
       /* The picture is written with its own filter only. */
       var keys = Object.assign({}, omit ? omit.keys : null, { Filter: 1, DecodeParms: 1, DP: 1 });
-      var dictText = emitDict(obj.value, keys, { Length: String(stripped.length) }).replace(/ >>$/, ' /Filter ' + pic.filter + (pic.parms ? ' /DecodeParms ' + pic.parms : '') + ' >>');
+      var dictText = pdfCleanText(emitDict(obj.value, keys, { Length: String(stripped.length) })).replace(/ >>$/, ' /Filter ' + pic.filter + (pic.parms ? ' /DecodeParms ' + pic.parms : '') + ' >>');
       replacement[id] = concat([fromLatin1(obj.id + ' ' + (obj.gen || 0) + ' obj\n' + dictText + '\nstream\n'), stripped, fromLatin1('\nendstream\nendobj\n')]);
       omitted[id] = Object.assign({}, keys, { Length: 1 });
       if (pic.parms) delete omitted[id].DecodeParms;
@@ -2128,8 +2894,9 @@
     if (!notes.length) notes.push('No document information dictionary or metadata stream was found. The file was still rewritten without incremental-update history.');
     var ids = Array.from(objects.keys()).filter(function (id) { return id > 0 && !skip[id]; }).sort(function (a, b) { return a - b; });
     var chunks = [pdfHeader(bytes)];
-    if (chunks[0].length && chunks[0][chunks[0].length - 1] !== 10) chunks.push(fromLatin1('\n'));
+    if (pdfHeaderText(bytes)) notes.push('Removed text from the comment lines at the top of the file.');
     var offsets = {};
+    var commentsCut = 0;
     /* Running total. Re-adding every chunk for every object was quadratic and
        stalled on documents with tens of thousands of objects. */
     var written = 0;
@@ -2138,9 +2905,11 @@
       var id = ids[i];
       var obj = objects.get(id);
       var body;
+      var said = replacement[id] ? null : pdfObjectComments(obj);
+      if (said && said.clean) commentsCut += said.found.length;
       if (replacement[id]) body = replacement[id];
-      else if (obj.raw) body = concat([obj.raw, fromLatin1('\n')]);
-      else if (obj.value && obj.value.raw) body = fromLatin1(obj.id + ' ' + (obj.gen || 0) + ' obj\n' + latin1(obj.value.raw) + '\nendobj\n');
+      else if (obj.raw) body = concat([said.clean || obj.raw, fromLatin1('\n')]);
+      else if (obj.value && obj.value.raw) body = fromLatin1(obj.id + ' ' + (obj.gen || 0) + ' obj\n' + latin1(said.clean || obj.value.raw) + '\nendobj\n');
       else throw new Error('Cannot serialize PDF object ' + id);
       offsets[id] = { off: written, gen: obj.gen || 0 };
       written += body.length;
@@ -2164,6 +2933,7 @@
        given to the document when it was created, so it ties the stripped copy
        to the original. Only encrypted files need it, and those are refused. */
     if (trailer.get('ID')) notes.push('Left out the trailer /ID. It is a fixed identifier that links copies of the same document.');
+    if (commentsCut) notes.push('Removed ' + commentsCut + ' comment' + (commentsCut === 1 ? '' : 's') + ' written inside objects.');
     trailerText += ' >>\nstartxref\n' + xrefAt + '\n%%EOF\n';
     chunks.push(fromLatin1(xref + trailerText));
     notes.push('Flattened the cross-reference table so earlier incremental copies of metadata are not kept.');
@@ -2190,8 +2960,8 @@
     if (bytes[0] === 0x50 && bytes[1] === 0x4b && (bytes[2] === 0x03 || bytes[2] === 0x05 || bytes[2] === 0x07) && (bytes[3] === 0x04 || bytes[3] === 0x06 || bytes[3] === 0x08)) return fmt('zip', 'ZIP', 'unsupported', 'application/zip');
     var info = ftypInfo(bytes);
     if (info) {
-      if (brandHit(info.brands, AVIF_BRANDS) && !brandHit(info.brands, { heic: 1, heix: 1, hevc: 1, hevx: 1 })) return fmt('avif', 'AVIF', 'unsupported', 'image/avif');
-      if (brandHit(info.brands, HEIC_BRANDS)) return fmt('heic', 'HEIC', 'best-effort', 'image/heic');
+      if (brandHit(info.brands, AVIF_BRANDS) && !brandHit(info.brands, { heic: 1, heix: 1, hevc: 1, hevx: 1 })) return fmt('avif', 'AVIF', 'full', 'image/avif');
+      if (brandHit(info.brands, HEIC_BRANDS)) return fmt('heic', 'HEIC', 'full', 'image/heic');
       if (info.brands.indexOf('M4A ') >= 0 || info.brands.indexOf('M4B ') >= 0) return fmt('m4a', 'M4A', 'best-effort', 'audio/mp4');
       if (info.major === 'qt  ' || info.brands.indexOf('qt  ') >= 0) return fmt('mov', 'MOV', 'best-effort', 'video/quicktime');
       return fmt('mp4', 'MP4', 'best-effort', 'video/mp4');
@@ -2200,8 +2970,47 @@
       var t = ascii(bytes, 4, 4);
       if (t === 'moov' || t === 'mdat' || t === 'wide' || t === 'free' || t === 'skip' || t === 'pnot') return fmt('mov', 'MOV', 'best-effort', 'video/quicktime');
     }
+    if (P.flacStart(bytes) >= 0) return fmt('flac', 'FLAC', 'full', 'audio/flac');
+    if (ascii(bytes, 0, 4) === 'RIFF' && ascii(bytes, 8, 4) === 'WAVE') return fmt('wav', 'WAV', 'full', 'audio/wav');
+    if (ascii(bytes, 0, 4) === 'OggS') {
+      var opus = bytes.length > 36 && ascii(bytes, 27 + bytes[26], 8) === 'OpusHead';
+      return opus ? fmt('opus', 'Opus', 'full', 'audio/ogg') : fmt('ogg', 'Ogg', 'full', 'audio/ogg');
+    }
+    if (startsWith(bytes, OLE_MAGIC)) {
+      var kind = P.cfbKind(bytes);
+      if (kind === 'doc') return fmt('doc', 'DOC', 'best-effort', 'application/msword');
+      if (kind === 'xls') return fmt('xls', 'XLS', 'best-effort', 'application/vnd.ms-excel');
+      if (kind === 'ppt') return fmt('ppt', 'PPT', 'best-effort', 'application/vnd.ms-powerpoint');
+      return fmt('ole', 'OLE file', 'unsupported', 'application/octet-stream');
+    }
     if (looksLikeMp3(bytes)) return fmt('mp3', 'MP3', 'full', 'audio/mpeg');
+    if (looksLikeSvg(bytes)) return fmt('svg', 'SVG', 'full', 'image/svg+xml');
     return fmt('unknown', 'Unknown', 'unsupported', '');
+  }
+
+  /* An SVG is text. It is recognized by an svg element near the top of a
+     file that starts like XML. */
+  function looksLikeSvg(bytes) {
+    var head = latin1(bytes.subarray(0, Math.min(bytes.length, 4096))).replace(/^\xef\xbb\xbf/, '');
+    if (head.indexOf('\u0000') >= 0 || !/^\s*</.test(head)) return false;
+    return /<svg[\s>]/.test(head.replace(/<!--[\s\S]*?-->/g, ''));
+  }
+  function isLegacyOffice(format) { return format === 'doc' || format === 'xls' || format === 'ppt'; }
+  function svgText(bytes) { return new TextDecoder('utf-8', { fatal: false }).decode(bytes); }
+
+  function stripSvgFile(bytes) {
+    var text = svgText(bytes);
+    var next = scrubSvg(text);
+    var notes = [];
+    var blocked = false;
+    if (next !== text) notes.push('Removed the metadata element, editor attributes, and comments.');
+    else notes.push('No SVG metadata, editor attributes, or comments were present.');
+    if (/data:image\/(?!svg)/i.test(next)) {
+      blocked = true;
+      notes.push('This SVG has a picture stored inside it as text. That picture was not checked.');
+    }
+    notes.push('Title and description elements are part of the drawing and are kept.');
+    return okResult('svg', 'full', new TextEncoder().encode(next), notes, blocked);
   }
 
   async function detect(bytes) {
@@ -2233,9 +3042,14 @@
       else if (detected.format === 'webp') items = scanWebp(bytes);
       else if (detected.format === 'gif') items = scanGif(bytes);
       else if (detected.format === 'tiff') items = parseTiffMetadata(bytes, 0, 'TIFF');
-      else if (detected.format === 'heic') items = scanHeic(bytes);
+      else if (detected.format === 'heic' || detected.format === 'avif') items = scanHeic(bytes);
       else if (detected.format === 'pdf') items = items.concat(await scanPdfLight(bytes));
       else if (detected.format === 'mp3') items = scanMp3(bytes);
+      else if (detected.format === 'flac') items = P.scanFlac(bytes);
+      else if (detected.format === 'wav') items = P.scanWav(bytes);
+      else if (detected.format === 'ogg' || detected.format === 'opus') items = P.scanOgg(bytes);
+      else if (isLegacyOffice(detected.format)) items = P.scanOle(bytes);
+      else if (detected.format === 'svg') items = svgItems(svgText(bytes), 'SVG', 'SVG');
       else if (detected.format === 'mp4' || detected.format === 'mov' || detected.format === 'm4a') items = scanQt(bytes);
       else if (isOoxml(detected.format) || isOdf(detected.format)) items = await scanOffice(bytes, depth);
       else notes.push(detected.format === 'bigtiff' ? 'BigTIFF is recognized and left untouched.' : 'This file type is not supported.');
@@ -2253,6 +3067,8 @@
 
   async function scanPdfLight(bytes) {
     var items = [];
+    var headerText = pdfHeaderText(bytes);
+    if (headerText) items.push(item('Header comment', headerText, 'PDF', 'PDF header'));
     try {
       var loaded = await loadPdf(bytes);
       var infoRef = loaded.trailer.get('Info');
@@ -2316,32 +3132,46 @@
     return s;
   }
 
-  async function stripLossless(bytes, depth) {
+  /* What a caller may ask for. Everything is off unless it is asked for. */
+  function stripOptions(options) {
+    options = options || {};
+    return {
+      keepOrientation: !!options.keepOrientation,
+      acceptChanges: !!options.acceptChanges,
+      removeComments: !!options.removeComments,
+      removeCustomXml: !!options.removeCustomXml
+    };
+  }
+
+  async function stripLossless(bytes, depth, options) {
+    /* stripLossless(bytes, options) is accepted as well. */
+    if (depth && typeof depth === 'object') { options = depth; depth = 0; }
     depth = depth || 0;
+    var opt = stripOptions(options);
     if (depth > MAX_NESTING) return failResult('unknown', 'Nested container is too deep.');
     var detected;
     try { detected = await detect(bytes); }
     catch (e) { return failResult('unknown', e.message); }
     if (detected.support === 'unsupported') {
       var why = detected.format === 'bigtiff' ? 'BigTIFF is not supported. The file was not modified.'
-        : detected.format === 'avif' ? 'AVIF is not a v1 format. The file was not modified.'
         : detected.format === 'zip' && detected.reason ? 'This ZIP could not be read (' + detected.reason + '). It was not modified.'
         : detected.format === 'zip' ? 'This ZIP is not an Office or ODF package. It was not modified.'
+        : detected.format === 'ole' ? 'This is an OLE file, but not a Word, Excel, or PowerPoint document this tool reads. The file was not modified.'
         : detected.format === 'xlsb' ? 'XLSB workbooks are stored as binary records this tool does not read. Save it as XLSX first. The file was not modified.'
         : 'Unsupported file type. The file was not modified.';
       return failResult(detected.format, why);
     }
     try {
       if (detected.format === 'jpeg') {
-        var j = stripJpeg(bytes);
+        var j = stripJpeg(bytes, opt.keepOrientation);
         return okResult('jpeg', 'full', j.bytes, j.notes, false);
       }
       if (detected.format === 'png') {
-        var p = stripPng(bytes);
+        var p = stripPng(bytes, opt.keepOrientation);
         return okResult('png', 'full', p.bytes, p.notes, false);
       }
       if (detected.format === 'webp') {
-        var w = stripWebp(bytes);
+        var w = stripWebp(bytes, opt.keepOrientation);
         return okResult('webp', 'full', w.bytes, w.notes, false);
       }
       if (detected.format === 'gif') {
@@ -2352,12 +3182,17 @@
         var t = rebuildTiff(bytes);
         return okResult('tiff', 'full', t, ['Rebuilt the TIFF with image tags only. Descriptive tags, EXIF, GPS, XMP, and IPTC were left out. ICC profiles are removed, so colors may shift.'], false);
       }
-      if (detected.format === 'heic') return stripHeic(bytes);
+      if (detected.format === 'heic' || detected.format === 'avif') return stripHeic(bytes, detected.format);
       if (detected.format === 'pdf') return await stripPdf(bytes);
       if (detected.format === 'mp3') return stripMp3(bytes);
+      if (detected.format === 'flac') { var fl = P.stripFlac(bytes); return okResult('flac', 'full', fl.bytes, fl.notes, false); }
+      if (detected.format === 'wav') { var wv = P.stripWav(bytes); return okResult('wav', 'full', wv.bytes, wv.notes, false); }
+      if (detected.format === 'ogg' || detected.format === 'opus') { var og = P.stripOgg(bytes); return okResult(detected.format, 'full', og.bytes, og.notes, false); }
+      if (isLegacyOffice(detected.format)) { var ol = P.stripOle(bytes, detected.format); return okResult(detected.format, 'best-effort', ol.bytes, ol.notes, true); }
+      if (detected.format === 'svg') return stripSvgFile(bytes);
       if (detected.format === 'mp4' || detected.format === 'mov' || detected.format === 'm4a') return stripIsoBmff(bytes, detected.format);
       if (isOoxml(detected.format) || isOdf(detected.format)) {
-        return await stripOffice(bytes, detected, depth);
+        return await stripOffice(bytes, detected, depth, opt);
       }
     } catch (e) {
       /* Some messages already end with this sentence. Say it once. */
@@ -2397,11 +3232,12 @@
   }
 
   var EXTENSIONS = {
-    jpeg: '.jpg', png: '.png', webp: '.webp', gif: '.gif', tiff: '.tif', heic: '.heic',
+    jpeg: '.jpg', png: '.png', webp: '.webp', gif: '.gif', tiff: '.tif', heic: '.heic', avif: '.avif',
     pdf: '.pdf', docx: '.docx', docm: '.docm', dotx: '.dotx', dotm: '.dotm',
     xlsx: '.xlsx', xlsm: '.xlsm', xltx: '.xltx', xltm: '.xltm',
     pptx: '.pptx', pptm: '.pptm', potx: '.potx', potm: '.potm', ppsx: '.ppsx', ppsm: '.ppsm', odt: '.odt', ods: '.ods', odp: '.odp',
-    mp3: '.mp3', mp4: '.mp4', mov: '.mov', m4a: '.m4a'
+    mp3: '.mp3', mp4: '.mp4', mov: '.mov', m4a: '.m4a',
+    flac: '.flac', wav: '.wav', ogg: '.ogg', opus: '.opus', svg: '.svg', doc: '.doc', xls: '.xls', ppt: '.ppt'
   };
 
   function extensionFor(format) { return EXTENSIONS[format] || '.bin'; }
@@ -2540,17 +3376,19 @@
     name = fileBaseName(name);
     if (!name || name === '.' || name === '..') name = 'file.bin';
     if (MANIFEST_NAMES[name.toLowerCase()]) name = name.replace(/(\.[^.]+)$/, '-file$1');
-    if (!used[name]) { used[name] = 1; return name; }
+    /* Names are compared without case. Report.jpg and report.jpg are one file
+       on Windows and macOS, and the second would replace the first on unzip. */
+    if (!used[name.toLowerCase()]) { used[name.toLowerCase()] = 1; return name; }
     var dot = name.lastIndexOf('.');
     var ext = dot > 0 ? name.slice(dot) : '';
     var stem = dot > 0 ? name.slice(0, dot) : name;
     var n = 2;
     var candidate = stem + '-' + n + ext;
-    while (used[candidate] || MANIFEST_NAMES[candidate.toLowerCase()]) {
+    while (used[candidate.toLowerCase()] || MANIFEST_NAMES[candidate.toLowerCase()]) {
       n++;
       candidate = stem + '-' + n + ext;
     }
-    used[candidate] = 1;
+    used[candidate.toLowerCase()] = 1;
     return candidate;
   }
 
@@ -2835,6 +3673,84 @@
     return { manifest: manifest, files: outputs, json: json, csv: csv, text: text, zip: zip };
   }
 
+  /* ------------------------------------------------------------------ scan report
+     The opposite of the clean pack manifest: what was found, values and all,
+     for someone who is examining files, not cleaning them. Nothing is
+     stripped. Filenames are the file's own name, never a folder path. */
+
+  function gpsOf(items) {
+    var lat = null, lon = null, latRef = '', lonRef = '';
+    var m;
+    for (var i = 0; i < items.length; i++) {
+      var tag = String(items[i].tag || '');
+      var value = String(items[i].value || '');
+      if (/^GPSLatitudeRef$/i.test(tag)) latRef = value.trim().charAt(0).toUpperCase();
+      else if (/^GPSLongitudeRef$/i.test(tag)) lonRef = value.trim().charAt(0).toUpperCase();
+      else if (/^GPSLatitude$/i.test(tag) && lat == null && (m = /\(([-\d.]+) deg\)/.exec(value))) lat = parseFloat(m[1]);
+      else if (/^GPSLongitude$/i.test(tag) && lon == null && (m = /\(([-\d.]+) deg\)/.exec(value))) lon = parseFloat(m[1]);
+    }
+    if (lat != null && lon != null) {
+      if (latRef === 'S') lat = -Math.abs(lat);
+      if (lonRef === 'W') lon = -Math.abs(lon);
+      return { latitude: lat, longitude: lon };
+    }
+    for (var k = 0; k < items.length; k++) {
+      if (items[k].sensitive !== 'gps') continue;
+      m = /([+-]\d{1,2}\.\d+)([+-]\d{1,3}\.\d+)/.exec(String(items[k].value || ''));
+      if (m) return { latitude: parseFloat(m[1]), longitude: parseFloat(m[2]) };
+    }
+    return null;
+  }
+
+  async function scanReport(files, options) {
+    options = options || {};
+    var when = options.generatedAt;
+    if (typeof when !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(when)) when = new Date().toISOString();
+    var rows = [];
+    var header = ['index', 'filename', 'sha256', 'size_bytes', 'format', 'support', 'field', 'value', 'group', 'where', 'flag'];
+    var lines = [header.map(csvCell).join(',')];
+    files = files || [];
+    for (var i = 0; i < files.length; i++) {
+      var f = files[i] || {};
+      var bytes = f.bytes && typeof f.bytes.length === 'number' ? asBytes(f.bytes) : null;
+      var found = f.scan || (bytes ? await scan(bytes) : { detected: {}, items: [] });
+      var detected = found.detected || {};
+      var items = (found.items || []).filter(function (it) { return it && !it.structural; });
+      var row = {
+        index: i + 1,
+        filename: fileBaseName(f.name) || 'untitled',
+        sha256: bytes ? await sha256Hex(bytes, !!options.forceJsHash) : null,
+        sizeBytes: bytes ? bytes.length : null,
+        format: oneLine(detected.label, 80) || 'Unknown',
+        support: oneLine(detected.support, 40) || 'unsupported',
+        gps: gpsOf(items),
+        itemCount: items.length,
+        items: items.map(function (it) {
+          return { field: String(it.tag), value: String(it.value).slice(0, 2000), group: it.group || '', where: it.source || '', flag: it.sensitive || '' };
+        })
+      };
+      rows.push(row);
+      if (!row.items.length) lines.push([row.index, row.filename, row.sha256 || '', row.sizeBytes == null ? '' : row.sizeBytes, row.format, row.support, '', '', '', '', ''].map(csvCell).join(','));
+      for (var n = 0; n < row.items.length; n++) {
+        var it = row.items[n];
+        lines.push([row.index, row.filename, row.sha256 || '', row.sizeBytes == null ? '' : row.sizeBytes, row.format, row.support, it.field, oneLine(it.value, 2000), it.group, it.where, it.flag].map(csvCell).join(','));
+      }
+    }
+    var report = {
+      tool: 'Exif Exorcist',
+      version: P.VERSION,
+      generatedAt: when,
+      note: 'Scan report. It lists the metadata values that were read from each file, so treat it like the files themselves. Nothing was stripped. Folder paths are not included.',
+      fileCount: rows.length,
+      files: rows
+    };
+    var json = JSON.stringify(report, null, 2) + '\n';
+    var csv = '\uFEFF' + lines.join('\r\n') + '\r\n';
+    var enc = new TextEncoder();
+    var zip = writeZip([{ name: 'scan-report.json', data: enc.encode(json) }, { name: 'scan-report.csv', data: enc.encode(csv) }]);
+    return { report: report, json: json, csv: csv, zip: zip };
+  }
+
   async function processBatch(inputs, options) {
     var opt = options || {};
     var list = inputs || [];
@@ -2863,7 +3779,7 @@
       var before, stripped, after;
       try {
         before = await scan(bytes);
-        stripped = await stripLossless(bytes);
+        stripped = await stripLossless(bytes, 0, opt);
         after = stripped.ok ? await scan(stripped.bytes) : before;
       } catch (err) {
         var why = err && err.message ? err.message : String(err);
@@ -2903,6 +3819,8 @@
     sha256Hex: sha256Hex,
     sanitizePrefix: sanitizePrefix,
     outputFilename: outputFilename,
+    uniqueZipName: uniqueZipName,
+    scanReport: scanReport,
     cleanPack: cleanPack,
     processBatch: processBatch
   };

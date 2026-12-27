@@ -473,6 +473,16 @@
           if (xmp) items.push.apply(items, parseXmp(xmp, source || 'TIFF XMP'));
           continue;
         }
+        if (tag === 347 && group !== 'GPS') {
+          /* JPEGTables: a JPEG stream of its own. Report what rides in it. */
+          var jt = readInlineOrPointed(bytes, hdr, base, type, cnt, e + 8);
+          try {
+            if (jt && jt[0] === 0xff && jt[1] === 0xd8) {
+              scanJpeg(jt).forEach(function (found) { found.source = 'TIFF JPEGTables → ' + found.source; items.push(found); });
+            }
+          } catch (err) { /* not a readable JPEG stream, so nothing to list */ }
+          continue;
+        }
         if (STRUCTURAL_TAGS[tag] && group !== 'GPS') continue;
         if (tag === 34665 || tag === 34853 || tag === 330) continue;
         var name = tagLabel(tag, group);
@@ -508,6 +518,24 @@
     return items;
   }
 
+  /* The smallest EXIF block there is: one directory with the orientation tag
+     and nothing else. Written when the caller asks to keep the orientation. */
+  function orientationTiff(value) {
+    return Uint8Array.of(0x49, 0x49, 0x2a, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, value, 0, 0, 0, 0, 0, 0, 0);
+  }
+  /* The orientation value when the block is exactly that, and 0 otherwise.
+     Only this exact block is passed over by the scan. */
+  function orientationOnly(tiff) {
+    if (!tiff || tiff.length !== 26) return 0;
+    var want = orientationTiff(tiff[18]);
+    for (var i = 0; i < 26; i++) if (tiff[i] !== want[i]) return 0;
+    return tiff[18] >= 1 && tiff[18] <= 8 ? tiff[18] : 0;
+  }
+  function orientationItem(value, group, source) {
+    return item('Orientation', 'Orientation flag only (value ' + value + '). Kept on request.', group, source, { structural: true });
+  }
+  var KEPT_ORIENTATION = 'Kept the orientation flag (value %) so the picture still displays the right way up. Nothing else from the EXIF block was kept.';
+
   function stripJpegBlob(blob) {
     try {
       if (blob && blob.length > 4 && blob[0] === 0xff && blob[1] === 0xd8) return stripJpeg(blob).bytes;
@@ -532,9 +560,11 @@
       /* Refuse rather than quietly hand back a document with pages missing. */
       if (pages.length >= MAX_PAGES) throw new Error('TIFF has more than ' + MAX_PAGES + ' pages.');
       seen[off] = 1;
-      if (off + 2 > bytes.length) break;
+      /* A directory that runs past the end of the file used to end the walk in
+         silence, and the pages after it were left out of the output. */
+      if (off + 2 > bytes.length) throw new Error('TIFF directory for page ' + (pages.length + 1) + ' starts past the end of the file.');
       var count = hdr.view.getUint16(off, hdr.le);
-      if (count > 4000 || off + 2 + count * 12 + 4 > bytes.length) break;
+      if (count > 4000 || off + 2 + count * 12 + 4 > bytes.length) throw new Error('TIFF directory for page ' + (pages.length + 1) + ' runs past the end of the file.');
       var entries = [];
       var compression = 1;
       for (var i = 0; i < count; i++) {
@@ -607,7 +637,11 @@
         if (!KEEP_TIFF[ent.tag]) continue;
         if (ent.tag === 273 || ent.tag === 324 || ent.tag === 279 || ent.tag === 325 || ent.tag === 513 || ent.tag === 514) continue;
         if (!ent.data) continue;
-        kept.push({ tag: ent.tag, type: ent.type, count: ent.count, data: ent.data });
+        var keptData = ent.data;
+        /* JPEGTables is a JPEG stream with tables only. It can still carry
+           comment and application segments, so it goes through the JPEG stripper. */
+        if (ent.tag === 347) keptData = stripJpegBlob(ent.data);
+        kept.push({ tag: ent.tag, type: ent.type, count: keptData.length === ent.data.length ? ent.count : keptData.length, data: keptData });
       }
       var role = (strips && strips.tag === 324) ? 324 : (strips ? strips.tag : 513);
       if (role === 273 || role === 324) {
@@ -754,6 +788,8 @@
     var end = walkJpeg(bytes, function (marker, payload) {
       if (marker === 0xfe) {
         items.push(item('Comment', asciiFrom(payload), 'JPEG', 'JPEG COM'));
+      } else if (marker === 0xe1 && ascii(payload, 0, 6) === 'Exif\x00\x00' && orientationOnly(payload.subarray(6))) {
+        items.push(orientationItem(orientationOnly(payload.subarray(6)), 'JPEG', 'JPEG APP1 EXIF'));
       } else if (marker === 0xe1 && ascii(payload, 0, 6) === 'Exif\x00\x00') {
         var exif = parseTiffMetadata(payload, 6, 'JPEG APP1 EXIF');
         if (exif.length) items.push.apply(items, exif);
@@ -882,7 +918,7 @@
     return sawEoi ? i : bytes.length;
   }
 
-  function stripJpeg(bytes) {
+  function stripJpeg(bytes, keepOrientation) {
     if (!(bytes[0] === 0xff && bytes[1] === 0xd8)) throw new Error('Not a JPEG.');
     var parts = [bytes.subarray(0, 2)];
     var notes = [];
@@ -937,7 +973,10 @@
     }
     if (!notes.length) notes.push('No JPEG metadata segments were present.');
     else if (notes.some(function (n) { return n.indexOf('ICC') >= 0; })) notes.push('The ICC profile was removed. Colors may shift.');
-    if (orientation > 1 && orientation <= 8) {
+    if (orientation > 1 && orientation <= 8 && keepOrientation) {
+      parts.splice(1, 0, Uint8Array.of(0xff, 0xe1, 0, 34, 0x45, 0x78, 0x69, 0x66, 0, 0), orientationTiff(orientation));
+      notes.push(KEPT_ORIENTATION.replace('%', orientation));
+    } else if (orientation > 1 && orientation <= 8) {
       notes.push('The EXIF orientation flag (value ' + orientation + ') went with the EXIF segment. The pixels were not rotated, so the picture may now display sideways or mirrored.');
     }
     if (trailing > 0) {
@@ -988,6 +1027,8 @@
         jobs.push({ type: type, data: data });
       } else if (type === 'iTXt') {
         jobs.push({ type: type, data: data });
+      } else if (type === 'eXIf' && orientationOnly(data)) {
+        items.push(orientationItem(orientationOnly(data), 'PNG', 'PNG eXIf'));
       } else if (type === 'eXIf') {
         items.push.apply(items, parseTiffMetadata(data, 0, 'PNG eXIf'));
       } else if (type === 'tIME' && data.length >= 7) {
@@ -1036,7 +1077,7 @@
     return { s: s, end: p + 1 };
   }
 
-  function stripPng(bytes) {
+  function stripPng(bytes, keepOrientation) {
     var parts = [bytes.subarray(0, 8)];
     var notes = [];
     var orientation = 0;
@@ -1049,7 +1090,16 @@
         if (type === 'eXIf' && !orientation) orientation = exifOrientation(concat([new Uint8Array(6), data]));
       }
     });
-    if (orientation > 1 && orientation <= 8) {
+    if (orientation > 1 && orientation <= 8 && keepOrientation && parts.length > 1) {
+      var body = concat([Uint8Array.of(0x65, 0x58, 0x49, 0x66), orientationTiff(orientation)]);
+      var chunk = new Uint8Array(12 + 26);
+      setU32be(chunk, 0, 26);
+      chunk.set(body, 4);
+      setU32be(chunk, 34, crc32(body));
+      /* Right after IHDR, which is always the first chunk kept. */
+      parts.splice(2, 0, chunk);
+      notes.push(KEPT_ORIENTATION.replace('%', orientation));
+    } else if (orientation > 1 && orientation <= 8) {
       notes.push('The EXIF orientation flag (value ' + orientation + ') went with the EXIF chunk. The pixels were not rotated, so the picture may now display sideways or mirrored.');
     }
     if (!notes.length) notes.push('No PNG metadata chunks were present.');
@@ -1112,9 +1162,12 @@
   function scanWebp(bytes) {
     var items = [];
     walkWebp(bytes, function (type, data) {
+      if (type === 'VP8X' && data.length > 10) items.push(item('VP8X', (data.length - 10) + ' extra bytes after the WebP header', 'WebP', 'WebP chunk'));
+      else if (type === 'ANIM' && data.length > 6) items.push(item('ANIM', (data.length - 6) + ' extra bytes after the animation header', 'WebP', 'WebP chunk'));
       if (type === 'EXIF') {
         /* Some writers put the JPEG-style "Exif\0\0" prefix in front of the TIFF header. */
         var base = ascii(data, 0, 6) === 'Exif\x00\x00' ? 6 : 0;
+        if (!base && orientationOnly(data)) { items.push(orientationItem(orientationOnly(data), 'WebP', 'WebP EXIF')); return; }
         var exif = parseTiffMetadata(data, base, 'WebP EXIF');
         if (exif.length) items.push.apply(items, exif);
         else items.push(item('EXIF', 'EXIF chunk (' + data.length + ' bytes)', 'WebP', 'WebP EXIF'));
@@ -1135,7 +1188,23 @@
     return items;
   }
 
-  function stripWebp(bytes) {
+  /* Size and alpha of a WebP that has no VP8X header chunk, read from the
+     picture chunk. A file needs a VP8X chunk before it can carry EXIF. */
+  function webpCanvas(chunks) {
+    for (var i = 0; i < chunks.length; i++) {
+      var d = chunks[i].data;
+      if (chunks[i].type === 'VP8 ' && d.length >= 10 && d[3] === 0x9d && d[4] === 0x01 && d[5] === 0x2a) {
+        return { width: u16le(d, 6) & 0x3fff, height: u16le(d, 8) & 0x3fff, alpha: false };
+      }
+      if (chunks[i].type === 'VP8L' && d.length >= 5 && d[0] === 0x2f) {
+        var bits = u32le(d, 1);
+        return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1, alpha: !!((bits >>> 28) & 1) };
+      }
+    }
+    return null;
+  }
+
+  function stripWebp(bytes, keepOrientation) {
     var chunks = [];
     var notes = [];
     var orientation = 0;
@@ -1156,11 +1225,35 @@
       }
       if (type === 'VP8X' && copy.length) {
         copy[0] = copy[0] & ~0x2c;
+        /* The header chunk is ten bytes. Anything after them is not header data. */
+        if (copy.length > 10) { copy = copy.slice(0, 10); notes.push('Removed extra bytes from the WebP header chunk'); }
       }
+      if (type === 'ANIM' && copy.length > 6) { copy = copy.slice(0, 6); notes.push('Removed extra bytes from the WebP animation chunk'); }
       chunks.push({ type: type, data: copy });
     }, true);
     if (!chunks.some(function (c) { return c.type === 'VP8 ' || c.type === 'VP8L' || c.type === 'ANMF'; })) {
       throw new Error('WebP has no image data chunk.');
+    }
+    var keptOrientation = false;
+    if (orientation > 1 && orientation <= 8 && keepOrientation) {
+      var header = null;
+      for (var hx = 0; hx < chunks.length; hx++) if (chunks[hx].type === 'VP8X' && chunks[hx].data.length >= 10) header = chunks[hx];
+      if (!header) {
+        var canvas = webpCanvas(chunks);
+        if (canvas && canvas.width && canvas.height) {
+          var vx = new Uint8Array(10);
+          vx[0] = canvas.alpha ? 0x10 : 0;
+          vx[4] = (canvas.width - 1) & 255; vx[5] = ((canvas.width - 1) >> 8) & 255; vx[6] = ((canvas.width - 1) >> 16) & 255;
+          vx[7] = (canvas.height - 1) & 255; vx[8] = ((canvas.height - 1) >> 8) & 255; vx[9] = ((canvas.height - 1) >> 16) & 255;
+          header = { type: 'VP8X', data: vx };
+          chunks.unshift(header);
+        }
+      }
+      if (header) {
+        header.data[0] |= 0x08;
+        chunks.push({ type: 'EXIF', data: orientationTiff(orientation) });
+        keptOrientation = true;
+      }
     }
     var parts = [new Uint8Array(12)];
     for (var i = 0; i < chunks.length; i++) {
@@ -1175,7 +1268,8 @@
     out[0] = 0x52; out[1] = 0x49; out[2] = 0x46; out[3] = 0x46;
     setU32le(out, 4, out.length - 8);
     out[8] = 0x57; out[9] = 0x45; out[10] = 0x42; out[11] = 0x50;
-    if (orientation > 1 && orientation <= 8) {
+    if (keptOrientation) notes.push(KEPT_ORIENTATION.replace('%', orientation));
+    else if (orientation > 1 && orientation <= 8) {
       notes.push('The EXIF orientation flag (value ' + orientation + ') went with the EXIF chunk. The pixels were not rotated, so the picture may now display sideways or mirrored.');
     }
     if (!notes.length) notes.push('No WebP metadata chunks were present.');

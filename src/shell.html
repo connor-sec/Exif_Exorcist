@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob: data:; media-src blob:; connect-src 'none'; font-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; worker-src 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob: data:; media-src blob:; connect-src 'none'; font-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; worker-src blob:">
 <title>Exif Exorcist v1.0</title>
 <style>
 :root {
@@ -104,6 +104,9 @@ legend { font-weight: 650; margin-bottom: 8px; }
 }
 #mode-note { min-height: 1.5em; color: var(--muted); }
 .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+progress { display: block; width: 100%; margin-top: 12px; accent-color: var(--accent); }
+progress[hidden], button[hidden] { display: none; }
+.hint { color: var(--muted); font-size: 0.92em; margin: 8px 0 0; }
 button, .drop {
   font: inherit;
 }
@@ -214,10 +217,21 @@ footer a { color: var(--accent); }
     <p class="warning" id="canvas-warning">Canvas re-encode throws the original file away and builds a new PNG from pixels. Metadata does not carry over, but quality can drop, color can shift, bit depth is flattened, and animations keep only the first frame. Use it when you accept that loss, or when a best-effort container still shows metadata.</p>
     <p id="mode-note" aria-live="polite"></p>
   </fieldset>
+  <fieldset>
+    <legend>Options</legend>
+    <label class="choice"><input type="checkbox" id="opt-orientation"> <span><strong>Keep the orientation flag.</strong> For JPEG, PNG, and WebP. Without it a photo taken in portrait can display sideways after its EXIF is removed. Only the flag is kept, nothing else from the EXIF block.</span></label>
+    <label class="choice"><input type="checkbox" id="opt-changes"> <span><strong>Accept tracked changes.</strong> For Word, Excel, and OpenDocument files. Inserted text stays and deleted text is removed for good. This changes what the document says.</span></label>
+    <label class="choice"><input type="checkbox" id="opt-comments"> <span><strong>Remove comments.</strong> For Word, Excel, PowerPoint, and OpenDocument files. The comments and their authors are removed from the document.</span></label>
+    <label class="choice"><input type="checkbox" id="opt-customxml"> <span><strong>Remove custom XML parts.</strong> For Word, Excel, and PowerPoint files. These can hold document-library properties. A form or content control that reads from one keeps the text it last showed.</span></label>
+  </fieldset>
   <div class="actions">
     <button type="button" id="strip" disabled>Strip and re-scan</button>
+    <button type="button" id="cancel" class="secondary" hidden>Cancel</button>
     <button type="button" id="zip" class="secondary" disabled>Download zip</button>
+    <button type="button" id="scan-report" class="secondary" disabled aria-describedby="report-help">Download scan report</button>
   </div>
+  <progress id="progress" max="1" value="0" hidden aria-label="Progress"></progress>
+  <p id="report-help" class="hint">The scan report lists what was found in each file, with the values, as JSON and CSV. It is for examining files, and nothing is stripped. Treat it like the files themselves.</p>
   <fieldset>
     <legend>Clean pack</legend>
     <p id="pack-help">After a strip, this builds a zip of the outputs and a manifest (JSON, CSV, and a text file for a report appendix). The manifest lists field names that were removed, not the values that were stored in them. Folder paths are never written.</p>
@@ -249,12 +263,17 @@ footer a { color: var(--accent); }
       <tr><th scope="row">WebP</th><td>Removes EXIF, XMP, and ICC chunks and clears those VP8X flags.</td><td>Full</td></tr>
       <tr><th scope="row">GIF</th><td>Removes comments, application extensions, and unrecognized extensions, and keeps animation blocks.</td><td>Full</td></tr>
       <tr><th scope="row">TIFF</th><td>Rebuilds baseline TIFF IFDs with image tags only. BigTIFF is refused.</td><td>Full</td></tr>
-      <tr><th scope="row">HEIC</th><td>Zeros known Exif and XMP item extents. Offsets stay put.</td><td>Best effort</td></tr>
+      <tr><th scope="row">HEIC, AVIF</th><td>Removes EXIF and XMP items from the item tables and overwrites their data with zeros. The picture data and offsets stay put. Image sequences are best effort.</td><td>Full for stills</td></tr>
+      <tr><th scope="row">SVG</th><td>Removes the metadata element, editor attributes, and comments. A picture stored inside the SVG is not checked.</td><td>Full</td></tr>
       <tr><th scope="row">PDF</th><td>Rewrites unencrypted files, clears Info and XMP, strips embedded JPEG EXIF, and removes signatures and objects no longer in use.</td><td>Full when the file parses</td></tr>
       <tr><th scope="row">DOCX, XLSX, PPTX, and their template and macro-enabled kinds</th><td>Drops document properties and signatures, clears author attributes, strips embedded images. Macros and embedded objects are reported and left in place.</td><td>Full</td></tr>
-      <tr><th scope="row">ODT, ODS, ODP</th><td>Replaces meta.xml with an empty office:meta.</td><td>Full</td></tr>
+      <tr><th scope="row">ODT, ODS, ODP</th><td>Replaces meta.xml with an empty office:meta and removes the preview thumbnail.</td><td>Full</td></tr>
+      <tr><th scope="row">DOC, XLS, PPT</th><td>Empties the document property streams in place and blanks the stored user name, Word's document dates, comment authors, and saved-by list.</td><td>Best effort</td></tr>
       <tr><th scope="row">MP3</th><td>Removes ID3v2, ID3v1, Lyrics3, and APEv2.</td><td>Full</td></tr>
-      <tr><th scope="row">MP4, MOV, M4A</th><td>Removes user-data, iTunes metadata, and XMP, then fixes chunk offsets.</td><td>Best effort</td></tr>
+      <tr><th scope="row">FLAC</th><td>Removes tags, pictures, application blocks, cue sheets, and padding. Stream information and the seek table stay.</td><td>Full</td></tr>
+      <tr><th scope="row">Ogg Vorbis, Opus</th><td>Replaces the tag packet with an empty one and renumbers the pages.</td><td>Full</td></tr>
+      <tr><th scope="row">WAV</th><td>Keeps the format, sample, cue, and loop chunks. Removes INFO lists, broadcast extension, XML, and ID3 chunks.</td><td>Full</td></tr>
+      <tr><th scope="row">MP4, MOV, M4A</th><td>Removes user-data, iTunes metadata, XMP, and timed metadata tracks (GPS, motion), then fixes chunk offsets. Subtitle tracks are reported and left in place.</td><td>Best effort</td></tr>
     </tbody>
   </table>
   </div>
@@ -263,7 +282,7 @@ footer a { color: var(--accent); }
   <p>Exif Exorcist v1.0. Maintained by @connor-sec. Released under the GNU Affero General Public License v3.0. Color profiles are removed on purpose, so colors may shift. This page does not claim a file is clean when a re-scan still finds metadata, and it does not certify best-effort formats.</p>
 </footer>
 </main>
-<script>
+<script id="engine">
 /* EXIF_EXORCIST_ENGINE_START */
 @@ENGINE@@
 /* EXIF_EXORCIST_ENGINE_END */

@@ -21,6 +21,102 @@
   var status = document.getElementById('status');
   var summary = document.getElementById('summary');
   var modeNote = document.getElementById('mode-note');
+  var cancelBtn = document.getElementById('cancel');
+  var reportBtn = document.getElementById('scan-report');
+  var progress = document.getElementById('progress');
+  var optOrientation = document.getElementById('opt-orientation');
+  var optChanges = document.getElementById('opt-changes');
+  var optComments = document.getElementById('opt-comments');
+  var optCustomXml = document.getElementById('opt-customxml');
+
+  function stripOptions() {
+    return {
+      keepOrientation: optOrientation.checked,
+      acceptChanges: optChanges.checked,
+      removeComments: optComments.checked,
+      removeCustomXml: optCustomXml.checked
+    };
+  }
+
+  /* ---- background worker ----
+     Scanning and stripping run in a worker built from this page's own engine
+     script, so a large file does not freeze the page and a run can be
+     cancelled. Nothing is fetched: the worker is a blob of text that is
+     already here. If the browser will not start it, the same calls run on
+     the page as they did before. */
+  var WORKER_TAIL = '\nself.onmessage = async function (ev) {' +
+    'var m = ev.data; try { var r;' +
+    'if (m.op === "scan") r = await self.ExifExorcist.scan(m.bytes);' +
+    'else { var s = await self.ExifExorcist.stripLossless(m.bytes, m.options); r = { stripped: s, after: s.ok ? await self.ExifExorcist.scan(s.bytes) : null }; }' +
+    'self.postMessage({ id: m.id, ok: true, result: r });' +
+    '} catch (e) { self.postMessage({ id: m.id, ok: false, error: String(e && e.message ? e.message : e) }); } };';
+  var worker = null;
+  var workerBroken = false;
+  var workerUrl = null;
+  var pending = {};
+  var nextCall = 1;
+
+  function runHere(op, bytes, options) {
+    if (op === 'scan') return EE.scan(bytes);
+    return EE.stripLossless(bytes, options).then(function (s) {
+      return (s.ok ? EE.scan(s.bytes) : Promise.resolve(null)).then(function (after) { return { stripped: s, after: after }; });
+    });
+  }
+
+  function startWorker() {
+    if (workerBroken || worker) return worker;
+    try {
+      if (!workerUrl) workerUrl = URL.createObjectURL(new Blob([document.getElementById('engine').textContent + WORKER_TAIL], { type: 'text/javascript' }));
+      worker = new Worker(workerUrl);
+      worker.onmessage = function (ev) {
+        var call = pending[ev.data.id];
+        if (!call) return;
+        delete pending[ev.data.id];
+        if (ev.data.ok) call.resolve(ev.data.result);
+        else call.reject(new Error(ev.data.error));
+      };
+      worker.onerror = function (ev) {
+        /* The worker could not start or died. Run what was waiting on the page. */
+        if (ev && ev.preventDefault) ev.preventDefault();
+        workerBroken = true;
+        worker = null;
+        var waiting = pending;
+        pending = {};
+        Object.keys(waiting).forEach(function (id) {
+          runHere(waiting[id].op, waiting[id].bytes, waiting[id].options).then(waiting[id].resolve, waiting[id].reject);
+        });
+      };
+    } catch (err) {
+      workerBroken = true;
+      worker = null;
+    }
+    return worker;
+  }
+
+  function engine(op, bytes, options) {
+    var w = startWorker();
+    if (!w) return runHere(op, bytes, options);
+    return new Promise(function (resolve, reject) {
+      var id = nextCall++;
+      pending[id] = { resolve: resolve, reject: reject, op: op, bytes: bytes, options: options };
+      w.postMessage({ id: id, op: op, bytes: bytes, options: options });
+    });
+  }
+
+  var CANCELLED = 'Cancelled';
+  function cancelWork() {
+    if (worker) { worker.terminate(); worker = null; }
+    var waiting = pending;
+    pending = {};
+    Object.keys(waiting).forEach(function (id) { waiting[id].reject(new Error(CANCELLED)); });
+  }
+
+  function showProgress(done, total) {
+    progress.hidden = false;
+    progress.max = Math.max(1, total);
+    progress.value = done;
+  }
+  function hideProgress() { progress.hidden = true; }
 
   function mode() {
     var picked = document.querySelector('input[name="mode"]:checked');
@@ -201,18 +297,20 @@
     /* Work from a snapshot. The list can change while a scan is awaited
        (another drop, or "Remove from list"), and indexing the live array
        then skips files or lands on an empty slot. */
-    var batch = files.slice();
+    var batch = files.filter(function (f) { return !f.before && !f.scanning; });
+    batch.forEach(function (f) { f.scanning = true; });
     for (var i = 0; i < batch.length; i++) {
-      if (batch[i].before || batch[i].scanning) continue;
-      batch[i].scanning = true;
+      setStatus('Scanning ' + (i + 1) + ' of ' + batch.length + '.');
+      showProgress(i, batch.length);
       try {
-        batch[i].before = await EE.scan(batch[i].bytes);
+        batch[i].before = await engine('scan', batch[i].bytes);
       } catch (err) {
         batch[i].before = scanFailure(err);
       }
       batch[i].scanning = false;
       batch[i].detected = batch[i].before.detected;
     }
+    if (!busy) hideProgress();
     render();
     var gps = 0;
     var serial = 0;
@@ -232,23 +330,52 @@
     stripBtn.disabled = busy || files.length === 0;
     zipBtn.disabled = busy || !files.some(function (f) { return f.result && f.result.bytes; });
     cleanPackBtn.disabled = busy || !files.some(function (f) { return f.result; });
+    reportBtn.disabled = busy || !files.some(function (f) { return f.before; });
+    cancelBtn.hidden = !busy;
   }
+
+  cancelBtn.addEventListener('click', function () {
+    if (!busy) return;
+    cancelled = true;
+    cancelWork();
+  });
+
+  reportBtn.addEventListener('click', async function () {
+    if (busy) return;
+    var scanned = files.filter(function (f) { return f.before; });
+    if (!scanned.length) return;
+    try {
+      var report = await EE.scanReport(scanned.map(function (f) { return { name: f.name, bytes: f.bytes, scan: f.before }; }));
+      downloadBytes('exif-exorcist-scan-report.zip', report.zip, 'application/zip');
+      setStatus('Scan report downloaded for ' + scanned.length + ' file' + (scanned.length === 1 ? '' : 's') + '. It lists the values that were found. Nothing was stripped.');
+    } catch (err) {
+      setStatus('Could not build the scan report (' + (err && err.message ? err.message : String(err)) + ').');
+    }
+  });
+
+  var cancelled = false;
 
   stripBtn.addEventListener('click', async function () {
     if (busy) return;
     busy = true;
+    cancelled = false;
     refreshActions();
     var useCanvas = mode() === 'canvas';
+    var options = stripOptions();
     /* A snapshot again, and every exit re-enables the button. Before, a file
        dropped in mid-run had no result yet, the summary loop threw on it, and
        the Strip button stayed disabled until the page was reloaded. */
     var batch = files.filter(function (f) { return f.before; });
     try {
-      for (var i = 0; i < batch.length; i++) {
+      var done = 0;
+      for (var i = 0; i < batch.length && !cancelled; i++) {
         setStatus('Stripping ' + (i + 1) + ' of ' + batch.length + '.');
+        showProgress(i, batch.length);
         try {
-          batch[i].result = await exorcise(batch[i], useCanvas);
+          batch[i].result = await exorcise(batch[i], useCanvas, options);
+          done++;
         } catch (err) {
+          if (cancelled) break;
           var reason = 'Stripping stopped with an error (' + (err && err.message ? err.message : String(err)) + '). The original file was not modified.';
           var failed = { ok: false, format: 'unknown', support: 'unsupported', bytes: null, notes: [], blocksClear: true, reason: reason };
           batch[i].result = { stripped: failed, after: batch[i].before, verdict: EE.judge(failed, batch[i].before), downloadName: null, bytes: null, method: useCanvas ? 'canvas' : 'lossless' };
@@ -260,7 +387,7 @@
         if (!f.result) return;
         counts[f.result.verdict.level] = (counts[f.result.verdict.level] || 0) + 1;
       });
-      var line = 'Finished. ' +
+      var line = (cancelled ? 'Cancelled after ' + done + ' of ' + batch.length + ' file' + (batch.length === 1 ? '' : 's') + '. ' : 'Finished. ') +
         counts.clear + ' with no metadata detected, ' +
         counts.unverified + ' not certified, ' +
         counts.residual + ' still carrying metadata, ' +
@@ -269,15 +396,16 @@
       summary.textContent = line;
     } finally {
       busy = false;
+      hideProgress();
       refreshActions();
     }
     var first = document.querySelector('.verdict');
     if (first) first.focus();
   });
 
-  async function exorcise(file, useCanvas) {
+  async function exorcise(file, useCanvas, options) {
     var detected = file.detected || await EE.detect(file.bytes);
-    var image = /^(jpeg|png|webp|gif|tiff|heic)$/.test(detected.format);
+    var image = /^(jpeg|png|webp|gif|tiff|heic|avif)$/.test(detected.format);
     if (useCanvas && image) {
       try {
         var png = await canvasPng(file.bytes, detected.mime);
@@ -301,8 +429,9 @@
         return { stripped: failed, after: file.before, verdict: EE.judge(failed, file.before), downloadName: null, bytes: null, method: 'canvas' };
       }
     }
-    var strippedLossless = await EE.stripLossless(file.bytes);
-    var afterScan = strippedLossless.ok ? await EE.scan(strippedLossless.bytes) : file.before;
+    var done = await engine('strip', file.bytes, options);
+    var strippedLossless = done.stripped;
+    var afterScan = strippedLossless.ok ? done.after : file.before;
     return {
       stripped: strippedLossless,
       after: afterScan,
@@ -404,14 +533,16 @@
     files.forEach(function (f) {
       if (!f.result || !f.result.bytes || !f.result.downloadName) return;
       var name = f.result.downloadName;
-      if (used[name]) {
+      /* Compared without case, so two names that differ only in case do not
+         overwrite each other when the zip is opened on Windows or macOS. */
+      if (used[name.toLowerCase()]) {
         var n = 2;
         var ext = name.replace(/^.*(\.[^.]+)$/, '$1');
         var stem = name.slice(0, name.length - ext.length);
-        while (used[stem + '-' + n + ext]) n++;
+        while (used[(stem + '-' + n + ext).toLowerCase()]) n++;
         name = stem + '-' + n + ext;
       }
-      used[name] = 1;
+      used[name.toLowerCase()] = 1;
       entries.push({ name: name, data: f.result.bytes });
     });
     if (!entries.length) return;
