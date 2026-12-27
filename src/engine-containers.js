@@ -686,7 +686,62 @@
     if (!notes.length) notes.push('No ID3 or APE tag was present.');
     var out = bytes.slice(start, end);
     if (!out.length) throw new Error('Stripping the tags left no audio frames. The file was not modified.');
+    /* An ID3 tag can sit in front of FLAC, AAC, or anything else. Taking the
+       tag off such a file and calling the rest clean left that format's own
+       tags (artist, title) in place under a "No metadata detected" result. */
+    if (!hasMpegAudio(out)) throw new Error('What follows the ID3 tag is not MPEG audio (it may be FLAC, AAC, or another format with its own tags). The file was not modified.');
     return okResult('mp3', 'full', out, notes, false);
+  }
+
+  var MPEG_KBPS_V1 = {
+    1: [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448],
+    2: [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
+    3: [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+  };
+  var MPEG_KBPS_V2 = {
+    1: [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],
+    2: [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+    3: [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+  };
+  var MPEG_RATES = { 3: [44100, 48000, 32000], 2: [22050, 24000, 16000], 0: [11025, 12000, 8000] };
+
+  /* Length in bytes of the MPEG audio frame at this offset, or 0 when the
+     four bytes there are not a frame header. */
+  function mpegFrameLength(b, o) {
+    if (o < 0 || o + 4 > b.length || b[o] !== 0xff || (b[o + 1] & 0xe0) !== 0xe0) return 0;
+    var ver = (b[o + 1] >> 3) & 3;
+    var layerBits = (b[o + 1] >> 1) & 3;
+    var br = (b[o + 2] >> 4) & 15;
+    var sr = (b[o + 2] >> 2) & 3;
+    var pad = (b[o + 2] >> 1) & 1;
+    if (ver === 1 || layerBits === 0 || br === 0 || br === 15 || sr === 3) return 0;
+    var layer = 4 - layerBits;
+    var kbps = (ver === 3 ? MPEG_KBPS_V1 : MPEG_KBPS_V2)[layer][br];
+    var rate = MPEG_RATES[ver][sr];
+    if (layer === 1) return (Math.floor(12000 * kbps / rate) + pad) * 4;
+    return Math.floor((layer === 3 && ver !== 3 ? 72000 : 144000) * kbps / rate) + pad;
+  }
+
+  /* True when a run of frames starts near the front: three in a row, or
+     frames up to the end of a file too short to hold three. One matching
+     header is not enough, since any compressed data has byte pairs that look
+     like one. Junk before the first frame is common, so a window is searched. */
+  function hasMpegAudio(bytes) {
+    var limit = Math.min(bytes.length - 4, 128 * 1024);
+    for (var i = 0; i <= limit; i++) {
+      if (bytes[i] !== 0xff) continue;
+      var at = i;
+      var frames = 0;
+      while (frames < 3) {
+        var len = mpegFrameLength(bytes, at);
+        if (!len) break;
+        frames++;
+        at += len;
+        if (at + 4 > bytes.length) return true;
+      }
+      if (frames >= 3) return true;
+    }
+    return false;
   }
 
   function looksLikeMp3(bytes) {
@@ -773,41 +828,45 @@
     for (var i = 0; i < entries.length; i++) {
       var nameBytes = enc.encode(entries[i].name);
       var data = entries[i].data;
+      /* An entry may bring its own deflate stream (see deflateEntries). */
+      var body = entries[i].deflated || data;
+      var method = entries[i].deflated ? 8 : 0;
       var crc = crc32(data);
       /* Bit 11 says the name is UTF-8. Without it, readers decode non-ASCII
          names as CP437 and show the wrong characters. */
       var gp = 0;
       for (var nb = 0; nb < nameBytes.length; nb++) if (nameBytes[nb] > 127) { gp = 0x0800; break; }
       if (nameBytes.length > 0xffff) throw new Error('A file name is too long for a ZIP.');
-      if (data.length > 0xfffffffe || offset + 30 + nameBytes.length + data.length > 0xfffffffe) throw new Error('The files are too large for one ZIP (4 GB limit).');
+      if (data.length > 0xfffffffe || offset + 30 + nameBytes.length + body.length > 0xfffffffe) throw new Error('The files are too large for one ZIP (4 GB limit).');
       var local = new Uint8Array(30 + nameBytes.length);
       var dv = new DataView(local.buffer);
       dv.setUint32(0, 0x04034b50, true);
       dv.setUint16(4, 20, true);
       dv.setUint16(6, gp, true);
-      dv.setUint16(8, 0, true);
+      dv.setUint16(8, method, true);
       dv.setUint16(12, DOS_DATE, true);
       dv.setUint32(14, crc, true);
-      dv.setUint32(18, data.length, true);
+      dv.setUint32(18, body.length, true);
       dv.setUint32(22, data.length, true);
       dv.setUint16(26, nameBytes.length, true);
       local.set(nameBytes, 30);
-      parts.push(local, data);
+      parts.push(local, body);
       var c = new Uint8Array(46 + nameBytes.length);
       var cv = new DataView(c.buffer);
       cv.setUint32(0, 0x02014b50, true);
       cv.setUint16(4, 20, true);
       cv.setUint16(6, 20, true);
       cv.setUint16(8, gp, true);
+      cv.setUint16(10, method, true);
       cv.setUint16(14, DOS_DATE, true);
       cv.setUint32(16, crc, true);
-      cv.setUint32(20, data.length, true);
+      cv.setUint32(20, body.length, true);
       cv.setUint32(24, data.length, true);
       cv.setUint16(28, nameBytes.length, true);
       cv.setUint32(42, offset, true);
       c.set(nameBytes, 46);
       central.push(c);
-      offset += local.length + data.length;
+      offset += local.length + body.length;
     }
     var cdSize = 0;
     for (var k = 0; k < central.length; k++) cdSize += central[k].length;
@@ -821,6 +880,33 @@
     return concat(parts.concat(central, [eocd]));
   }
 
+  /* Office and OpenDocument parts are XML and compress to a fraction of their
+     size. Written stored, a stripped document came out several times larger
+     than the file that went in. The mimetype entry of an OpenDocument file has
+     to stay stored. Without CompressionStream the entries are left as they are. */
+  async function deflateEntries(entries) {
+    if (typeof CompressionStream !== 'function') return entries;
+    var out = [];
+    for (var i = 0; i < entries.length; i++) {
+      var e = entries[i];
+      var packed = null;
+      if (e.name !== 'mimetype' && e.data.length > 64) {
+        try {
+          var reader = new Blob([e.data]).stream().pipeThrough(new CompressionStream('deflate-raw')).getReader();
+          var parts = [];
+          for (;;) {
+            var step = await reader.read();
+            if (step.done) break;
+            parts.push(step.value);
+          }
+          packed = concat(parts);
+        } catch (err) { return entries; }
+      }
+      out.push(packed && packed.length < e.data.length ? { name: e.name, data: e.data, deflated: packed } : e);
+    }
+    return out;
+  }
+
   var EMPTY_ODF_META = fromLatin1(
     '<?xml version="1.0" encoding="UTF-8"?>\n' +
     '<office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/" office:version="1.2"><office:meta/></office:document-meta>\n'
@@ -831,25 +917,40 @@
      lists of PowerPoint and Excel, and the local folder path Excel records
      (which usually contains the Windows user name). Values are blanked, not
      removed, so every index and reference in the document still resolves. */
+  /* Rules marked attr change attributes, so they run on tags only. Run on the
+     whole part, they also rewrote the document's own words: a sentence such as
+     userName="admin" in a report lost its value. */
   var OFFICE_SCRUB = [
-    { re: /\b((?:[A-Za-z0-9]+:)?(?:author|initials|userId|userName|lastModifiedBy|refreshedBy))=(?:"[^"]*"|'[^']*')/g, to: '$1=""' },
+    { attr: true, re: /\b((?:[A-Za-z0-9]+:)?(?:author|initials|userId|userName|lastModifiedBy|refreshedBy))=(?:"[^"]*"|'[^']*')/g, to: '$1=""' },
     /* Revision and comment timestamps, and the revision save ids Word uses to
        tell editing sessions apart. All are optional attributes. */
-    { file: /^word\//i, re: /\s+w(?:16du)?:date(?:Utc)?=(?:"[^"]*"|'[^']*')/g, to: '' },
-    { file: /^word\//i, re: /\s+w:rsid[A-Za-z]*=(?:"[^"]*"|'[^']*')/g, to: '' },
+    { attr: true, file: /^word\//i, re: /\s+w(?:16du)?:date(?:Utc)?=(?:"[^"]*"|'[^']*')/g, to: '' },
+    { attr: true, file: /^word\//i, re: /\s+w:rsid[A-Za-z]*=(?:"[^"]*"|'[^']*')/g, to: '' },
     { file: /^word\/settings\.xml$/i, re: /<w:rsids\b[^>]*>[\s\S]*?<\/w:rsids>/g, to: '' },
+    /* A fixed id Word and Excel give a document when it is first saved. Every
+       copy carries it, so it links a stripped copy to the original. */
+    { file: /^word\/settings\.xml$/i, re: /<w1[45]:docId\b[^>]*?(?:\/>|>\s*<\/w1[45]:docId>)/g, to: '' },
+    { file: /^xl\/workbook\.xml$/i, re: /<xr:revisionPtr\b[^>]*?(?:\/>|>\s*<\/xr:revisionPtr>)/g, to: '' },
     /* The attached template and the mail merge source are stored as paths on
        the author's machine. */
     { file: /^word\/settings\.xml$/i, re: /<w:attachedTemplate\b[^>]*?(?:\/>|>\s*<\/w:attachedTemplate>)/g, to: '' },
     { file: /^word\/settings\.xml$/i, re: /<w:mailMerge\b[^>]*>[\s\S]*?<\/w:mailMerge>/g, to: '' },
-    { file: /\.rels$/i, re: /<Relationship\b[^>]*\/(?:attachedTemplate|mailMergeSource|mailMergeHeaderSource|thumbnail)"[^>]*?(?:\/>|>\s*<\/Relationship>)/g, to: '' },
-    { file: /(?:commentAuthors|(?:^|\/)authors)\.xml$/i, re: /\b(name)=(?:"[^"]*"|'[^']*')/g, to: '$1=""' },
-    { file: /revisions\/userNames\.xml$/i, re: /\b(name)=(?:"[^"]*"|'[^']*')/g, to: '$1=""' },
-    { file: /persons\/[^\/]*\.xml$/i, re: /\b(displayName)=(?:"[^"]*"|'[^']*')/g, to: '$1=""' },
+    { file: /\.rels$/i, re: /<Relationship\b[^>]*\/(?:attachedTemplate|mailMergeSource|mailMergeHeaderSource|thumbnail|changesInfo|revisionInfo)"[^>]*?(?:\/>|>\s*<\/Relationship>)/g, to: '' },
+    { attr: true, file: /(?:commentAuthors|(?:^|\/)authors)\.xml$/i, re: /\b(name)=(?:"[^"]*"|'[^']*')/g, to: '$1=""' },
+    { attr: true, file: /revisions\/userNames\.xml$/i, re: /\b(name)=(?:"[^"]*"|'[^']*')/g, to: '$1=""' },
+    { attr: true, file: /persons\/[^\/]*\.xml$/i, re: /\b(displayName)=(?:"[^"]*"|'[^']*')/g, to: '$1=""' },
     { file: /comments?\d*\.xml$/i, re: /(<(?:[A-Za-z0-9]+:)?author(?:\s[^<>]*)?>)[^<]*(<\/(?:[A-Za-z0-9]+:)?author>)/g, to: '$1$2' },
     { re: /<mc:AlternateContent\b[^>]*>\s*<mc:Choice\b[^>]*>\s*<x15ac:absPath\b[^>]*\/>\s*<\/mc:Choice>\s*<\/mc:AlternateContent>/g, to: '' },
     { re: /(<x15ac:absPath\b[^>]*\burl=)(?:"[^"]*"|'[^']*')/g, to: '$1""' }
   ];
+  /* An element tag, with quoted attribute values read as a unit. Comments,
+     declarations, and closing tags are not matched. */
+  var XML_TAG = /<(?![!?\/])(?:[^<>"']|"[^"]*"|'[^']*')*>/g;
+  /* PowerPoint keeps a change log with each editor's name, account id, and
+     save times in these parts. Nothing in the deck refers to them. */
+  function isChangeHistoryPart(name) {
+    return /^ppt\/(?:changesInfos\/|revisionInfo\.xml$)/i.test(name);
+  }
   /* The same idea for OpenDocument: change-tracking and annotation authors
      live in content.xml and styles.xml, not in meta.xml. */
   var ODF_EPOCH = '1970-01-01T00:00:00';
@@ -972,36 +1073,42 @@
       }
       return items;
     }
+    /* Attributes are read from tags only, the same text the scrub rules
+       change. The document's own words are not attributes. */
+    var tags = (text.match(XML_TAG) || []).join('\n');
     var attr = /\b(?:[A-Za-z0-9]+:)?(author|initials|userId|userName|lastModifiedBy|refreshedBy)=(?:"([^"]+)"|'([^']+)')/g;
-    while ((m = attr.exec(text))) add(m[1], m[2] != null ? m[2] : m[3]);
+    while ((m = attr.exec(tags))) add(m[1], m[2] != null ? m[2] : m[3]);
     if (/^word\//i.test(name)) {
       var wd = /\sw(?:16du)?:date(?:Utc)?=(?:"([^"]+)"|'([^']+)')/g;
       var dates = 0;
-      while ((m = wd.exec(text)) && dates++ < 5) add('revision date', m[1] != null ? m[1] : m[2]);
-      if (/\sw:rsid[A-Za-z]*=|<w:rsids\b/.test(text)) add('rsid', 'Revision save identifiers');
+      while ((m = wd.exec(tags)) && dates++ < 5) add('revision date', m[1] != null ? m[1] : m[2]);
+      if (/\sw:rsid[A-Za-z]*=|<w:rsids\b/.test(tags)) add('rsid', 'Revision save identifiers');
+      if (/<w1[45]:docId\b/.test(tags)) add('Document id', 'A fixed identifier that links copies of this document');
       if (/<w:attachedTemplate\b/.test(text)) add('attachedTemplate', 'Attached template reference');
       if (/<w:mailMerge\b/.test(text)) add('mailMerge', 'Mail merge data source settings');
       if (/<w:(?:ins|del|moveFrom|moveTo)\b/.test(text)) add('Tracked changes', 'Tracked insertions or deletions are still in the document, including any deleted text. Accept or reject them in Word.');
     }
+    if (/^xl\/workbook\.xml$/i.test(name) && /<xr:revisionPtr\b/.test(tags)) add('Document id', 'A fixed identifier that links copies of this workbook');
     if (/(?:^|\/)connections\.xml$/i.test(name)) {
       var cn = /\b(connection|sourceFile|odcFile|url)=(?:"([^"]+)"|'([^']+)')/g;
-      while ((m = cn.exec(text))) add('Data connection', m[2] != null ? m[2] : m[3]);
+      while ((m = cn.exec(tags))) add('Data connection', m[2] != null ? m[2] : m[3]);
     }
     addLocalPaths(text, add);
-    if (/(?:commentAuthors|(?:^|\/)authors|revisions\/userNames)\.xml$/i.test(name)) {
+    if (/(?:commentAuthors|(?:^|\/)authors|revisions\/userNames)\.xml$/i.test(name) || isChangeHistoryPart(name)) {
       var nm = /\bname=(?:"([^"]+)"|'([^']+)')/g;
-      while ((m = nm.exec(text))) add('author', m[1] != null ? m[1] : m[2]);
+      while ((m = nm.exec(tags))) add('author', m[1] != null ? m[1] : m[2]);
     }
+    if (isChangeHistoryPart(name)) add('Change history', 'Editing history with editor names, account ids, and save times');
     if (/persons\/[^\/]*\.xml$/i.test(name)) {
       var dn = /\bdisplayName=(?:"([^"]+)"|'([^']+)')/g;
-      while ((m = dn.exec(text))) add('author', m[1] != null ? m[1] : m[2]);
+      while ((m = dn.exec(tags))) add('author', m[1] != null ? m[1] : m[2]);
     }
     if (/comments?\d*\.xml$/i.test(name)) {
       var au = /<(?:[A-Za-z0-9]+:)?author(?:\s[^<>]*)?>([^<]+)</g;
       while ((m = au.exec(text))) add('author', m[1]);
     }
     var ap = /<x15ac:absPath\b[^>]*\burl=(?:"([^"]+)"|'([^']+)')/g;
-    while ((m = ap.exec(text))) add('absPath', m[1] != null ? m[1] : m[2]);
+    while ((m = ap.exec(tags))) add('absPath', m[1] != null ? m[1] : m[2]);
     return items;
   }
 
@@ -1039,10 +1146,17 @@
     }
     if (/\.(xml|rels|vml)$/i.test(name)) {
       var next = text;
+      var attrRules = [];
       for (var r = 0; r < OFFICE_SCRUB.length; r++) {
         if (OFFICE_SCRUB[r].file && !OFFICE_SCRUB[r].file.test(name)) continue;
-        next = next.replace(OFFICE_SCRUB[r].re, OFFICE_SCRUB[r].to);
+        if (OFFICE_SCRUB[r].attr) attrRules.push(OFFICE_SCRUB[r]);
+        else next = next.replace(OFFICE_SCRUB[r].re, OFFICE_SCRUB[r].to);
       }
+      next = next.replace(XML_TAG, function (tag) {
+        if (tag.indexOf('=') < 0) return tag;
+        for (var a = 0; a < attrRules.length; a++) tag = tag.replace(attrRules[a].re, attrRules[a].to);
+        return tag;
+      });
       if (next !== text) notes.push('Cleared names, dates, and other identifying details in ' + name);
       text = next;
     }
@@ -1210,6 +1324,14 @@
           items.push(sub.items[s]);
         }
       } else {
+        /* The byte-signature check reads each part as it is stored in the
+           package once unpacked. Run on the package itself it sees only
+           compressed data, and a marker left in a part went unnoticed. */
+        var marks = P.safetyScan(e.data);
+        for (var sm = 0; sm < marks.length; sm++) {
+          marks[sm].source = e.name + ' → ' + marks[sm].source;
+          items.push(marks[sm]);
+        }
         var opaque = opaquePart(e.name, e.data);
         if (opaque === 'macros') items.push(item('Macros', 'Macro code can hold names and paths from the author\'s machine. It is left in place. Save the file without macros in Office if they are not needed.', kind.label, e.name));
         if (opaque === 'object') items.push(item('Embedded object', 'An embedded object keeps its own author and path fields. It is left in place. Remove it in Office, or paste it as a picture.', kind.label, e.name));
@@ -1243,6 +1365,7 @@
       for (var t = 0; t < entries.length; t++) {
         if (props[entries[t].name] || /^docprops\/thumbnail\.[a-z0-9]+$/i.test(entries[t].name)) plan.dropped[entries[t].name] = 1;
         if (isSignaturePart(entries[t].name, false)) plan.dropped[entries[t].name] = 1;
+        if (isChangeHistoryPart(entries[t].name)) plan.dropped[entries[t].name] = 1;
       }
     }
     for (var i = 0; i < entries.length; i++) {
@@ -1317,7 +1440,7 @@
     }
     if (signed) notes.push('Removed the digital signature. Rewriting the file breaks it, and it holds the signer\'s certificate.');
     if (!notes.length) notes.push('No document properties were found.');
-    return okResult(kind.format, 'full', writeZip(kept), notes, blocksClear);
+    return okResult(kind.format, 'full', writeZip(await deflateEntries(kept)), notes, blocksClear);
   }
 
   /* ------------------------------------------------------------------ PDF */
@@ -1779,17 +1902,30 @@
     return { trailer: trailer, objects: objects, map: map };
   }
 
+  /* The header is written fresh: the version, then the usual line of four
+     high bytes that marks the file as binary. Copying the first two lines as
+     they were kept anything a writer had put there, such as a name in a
+     comment, under a "No metadata detected" result. */
   function pdfHeader(bytes) {
-    var i = 0;
-    while (i < bytes.length && bytes[i] !== 10 && bytes[i] !== 13) i++;
-    if (bytes[i] === 13) i++;
-    if (bytes[i] === 10) i++;
-    if (bytes[i] === 37) {
-      while (i < bytes.length && bytes[i] !== 10 && bytes[i] !== 13) i++;
-      if (bytes[i] === 13) i++;
-      if (bytes[i] === 10) i++;
+    var at = indexOfBytes(bytes.subarray(0, Math.min(bytes.length, 1024)), fromLatin1('%PDF-'));
+    var m = at < 0 ? null : /^%PDF-(\d\.\d)/.exec(ascii(bytes, at, 8));
+    return concat([fromLatin1('%PDF-' + (m ? m[1] : '1.7') + '\n%'), Uint8Array.of(0xe2, 0xe3, 0xcf, 0xd3, 10)]);
+  }
+  /* Readable text in the header: anything after the version on the first
+     line, and a comment line under it that is words, not the binary marker. */
+  function pdfHeaderText(bytes) {
+    var head = latin1(bytes.subarray(0, Math.min(bytes.length, 1024)));
+    var at = head.indexOf('%PDF-');
+    if (at < 0) return '';
+    var lines = head.slice(at).split(/\r\n|\r|\n/);
+    var found = [];
+    var first = lines[0].replace(/^%PDF-\d\.\d/, '').trim();
+    if (first) found.push(first);
+    for (var i = 1; i < lines.length - 1 && lines[i].charAt(0) === '%'; i++) {
+      var words = lines[i].slice(1).trim();
+      if (/[A-Za-z0-9]{3,}/.test(words) && !/^%EOF/.test(lines[i])) found.push(words);
     }
-    return bytes.slice(0, i);
+    return found.join(' ').replace(/[^\x20-\x7e]+/g, ' ').trim().slice(0, 200);
   }
 
   function filtersOf(dict) {
@@ -2128,7 +2264,7 @@
     if (!notes.length) notes.push('No document information dictionary or metadata stream was found. The file was still rewritten without incremental-update history.');
     var ids = Array.from(objects.keys()).filter(function (id) { return id > 0 && !skip[id]; }).sort(function (a, b) { return a - b; });
     var chunks = [pdfHeader(bytes)];
-    if (chunks[0].length && chunks[0][chunks[0].length - 1] !== 10) chunks.push(fromLatin1('\n'));
+    if (pdfHeaderText(bytes)) notes.push('Removed text from the comment lines at the top of the file.');
     var offsets = {};
     /* Running total. Re-adding every chunk for every object was quadratic and
        stalled on documents with tens of thousands of objects. */
@@ -2253,6 +2389,8 @@
 
   async function scanPdfLight(bytes) {
     var items = [];
+    var headerText = pdfHeaderText(bytes);
+    if (headerText) items.push(item('Header comment', headerText, 'PDF', 'PDF header'));
     try {
       var loaded = await loadPdf(bytes);
       var infoRef = loaded.trailer.get('Info');
@@ -2540,17 +2678,19 @@
     name = fileBaseName(name);
     if (!name || name === '.' || name === '..') name = 'file.bin';
     if (MANIFEST_NAMES[name.toLowerCase()]) name = name.replace(/(\.[^.]+)$/, '-file$1');
-    if (!used[name]) { used[name] = 1; return name; }
+    /* Names are compared without case. Report.jpg and report.jpg are one file
+       on Windows and macOS, and the second would replace the first on unzip. */
+    if (!used[name.toLowerCase()]) { used[name.toLowerCase()] = 1; return name; }
     var dot = name.lastIndexOf('.');
     var ext = dot > 0 ? name.slice(dot) : '';
     var stem = dot > 0 ? name.slice(0, dot) : name;
     var n = 2;
     var candidate = stem + '-' + n + ext;
-    while (used[candidate] || MANIFEST_NAMES[candidate.toLowerCase()]) {
+    while (used[candidate.toLowerCase()] || MANIFEST_NAMES[candidate.toLowerCase()]) {
       n++;
       candidate = stem + '-' + n + ext;
     }
-    used[candidate] = 1;
+    used[candidate.toLowerCase()] = 1;
     return candidate;
   }
 

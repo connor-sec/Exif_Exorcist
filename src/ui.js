@@ -404,14 +404,16 @@
     files.forEach(function (f) {
       if (!f.result || !f.result.bytes || !f.result.downloadName) return;
       var name = f.result.downloadName;
-      if (used[name]) {
+      /* Compared without case, so two names that differ only in case do not
+         overwrite each other when the zip is opened on Windows or macOS. */
+      if (used[name.toLowerCase()]) {
         var n = 2;
         var ext = name.replace(/^.*(\.[^.]+)$/, '$1');
         var stem = name.slice(0, name.length - ext.length);
-        while (used[stem + '-' + n + ext]) n++;
+        while (used[(stem + '-' + n + ext).toLowerCase()]) n++;
         name = stem + '-' + n + ext;
       }
-      used[name] = 1;
+      used[name.toLowerCase()] = 1;
       entries.push({ name: name, data: f.result.bytes });
     });
     if (!entries.length) return;

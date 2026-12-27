@@ -1,4 +1,5 @@
 import { execFileSync } from 'child_process';
+import { inflateRawSync } from 'zlib';
 import { createHash } from 'crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
@@ -150,6 +151,27 @@ const be32 = (n) => Uint8Array.of((n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) 
 const le32 = (n) => Uint8Array.of(n & 255, (n >>> 8) & 255, (n >>> 16) & 255, (n >>> 24) & 255);
 const box = (type, ...payload) => { const body = cat(...payload); return cat(be32(8 + body.length), bin(type), body); };
 const pngChunk = (type, data) => cat(be32(data.length), bin(type), data, be32(0));
+/* The text of every entry in a zip, unpacked. Office outputs are deflated, so
+   a search of the raw package bytes finds nothing and proves nothing. */
+function flat(bytes) {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let eocd = bytes.length - 22;
+  while (eocd >= 0 && dv.getUint32(eocd, true) !== 0x06054b50) eocd--;
+  if (eocd < 0) throw new Error('not a zip');
+  let p = dv.getUint32(eocd + 16, true);
+  let out = '';
+  for (let n = dv.getUint16(eocd + 10, true); n > 0; n--) {
+    const method = dv.getUint16(p + 10, true);
+    const size = dv.getUint32(p + 20, true);
+    const nameLen = dv.getUint16(p + 28, true);
+    const local = dv.getUint32(p + 42, true);
+    const start = local + 30 + dv.getUint16(local + 26, true) + dv.getUint16(local + 28, true);
+    const body = bytes.subarray(start, start + size);
+    out += str(bytes.subarray(p + 46, p + 46 + nameLen)) + '\n' + str(method === 8 ? inflateRawSync(body) : body) + '\n';
+    p += 46 + nameLen + dv.getUint16(p + 30, true) + dv.getUint16(p + 32, true);
+  }
+  return out;
+}
 async function run(bytes) {
   const stripped = await EE.stripLossless(bytes);
   const after = stripped.ok ? await EE.scan(stripped.bytes) : null;
@@ -275,7 +297,8 @@ const DOC_XML = '<w:document xmlns:w="http://schemas.openxmlformats.org/wordproc
   const before = await EE.scan(docx);
   assert(before.items.some((i) => i.tag === 'userId') && before.items.some((i) => i.tag === 'initials'), 'comment author identifiers are reported');
   const r = await run(docx);
-  const out = str(r.stripped.bytes);
+  const out = flat(r.stripped.bytes);
+  assert(out.includes('word/people.xml') && out.includes('<w:t>'), 'the unpacked docx text is what gets searched');
   assert(r.stripped.ok && !out.includes('jane@example.test') && !out.includes('"JD"') && !out.includes('Jane Doe'), 'comment author identifiers are cleared');
   assert(r.verdict.level === 'clear', 'docx with comment authors verdict ' + r.verdict.level);
 
@@ -286,7 +309,7 @@ const DOC_XML = '<w:document xmlns:w="http://schemas.openxmlformats.org/wordproc
     { name: 'xl/comments1.xml', data: enc.encode('<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors><author>Jane Doe</author></authors></comments>') }
   ]);
   const rx = await run(xl);
-  const outx = str(rx.stripped.bytes);
+  const outx = flat(rx.stripped.bytes);
   assert(rx.stripped.ok && !outx.includes('jane.doe') && !outx.includes('Jane Doe'), 'Excel folder path and comment author are cleared');
   assert(outx.includes('<authors><author></author></authors>'), 'Excel comment author list keeps its slots');
 }
@@ -946,6 +969,154 @@ const exifJpeg = read('sample.jpg');
   assert((await EE.scan(cat(frames, tail))).items.some((i) => i.source === 'ID3v2 footer'), 'an ID3 tag at the end is reported');
   const rm = await run(mp3);
   assert(rm.verdict.level === 'clear' && Buffer.compare(rm.stripped.bytes, frames) === 0, 'an ID3 tag at the end is removed: ' + rm.verdict.level);
+}
+
+/* ------------------------------------------------------------------ fixes after v1.1
+   Each block is a file that either lost part of its content or came back
+   "No metadata detected" with a name or an identifier still in it. */
+
+{ // Word: the document's own words are not attributes, and are left alone.
+  const W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml"';
+  const said = 'The config sets userName="admin" and author="svc_backup", with w:date="2026-01-01" and w:rsidR="00AB12CD".';
+  const doc = '<w:document ' + W + '><w:body><w:p w:rsidR="00AB12CD"><w:ins w:id="1" w:author="Jane Doe" w:date="2024-07-04T13:37:00Z"/><w:r><w:t xml:space="preserve">' + said + '</w:t></w:r></w:p></w:body></w:document>';
+  const settings = '<w:settings ' + W + '><w:zoom w:percent="100"/><w14:docId w14:val="4F2A9C11"/><w15:docId w15:val="{6B1E8D52-0C7A-4E0B-9E7D-0A8B6F1C2D3E}"/></w:settings>';
+  const docx = EE.writeZip([
+    { name: '[Content_Types].xml', data: enc.encode(CT_WORD) },
+    { name: 'word/document.xml', data: enc.encode(doc) },
+    { name: 'word/settings.xml', data: enc.encode(settings) }
+  ]);
+  const before = await EE.scan(docx);
+  assert(before.items.some((i) => i.tag === 'author' && i.value === 'Jane Doe'), 'an author attribute on a tag is still reported');
+  assert(!before.items.some((i) => i.value === 'admin' || i.value === 'svc_backup'), 'words in the document text are not reported as attributes');
+  assert(before.items.some((i) => i.tag === 'Document id'), 'the Word document id is reported');
+  const r = await run(docx);
+  const body = zipText(r.stripped.bytes, 'word/document.xml');
+  assert(r.stripped.ok && body.includes(said), 'document text that looks like an attribute is left as written');
+  assert(!body.includes('Jane Doe') && !body.includes('2024-07-04') && !/<w:p w:rsidR/.test(body), 'attributes on tags are still cleared');
+  const set = zipText(r.stripped.bytes, 'word/settings.xml');
+  assert(!/docId|4F2A9C11|6B1E8D52/.test(set) && set.includes('<w:zoom'), 'the Word document ids are removed and the settings stay');
+}
+
+{ // Excel: the workbook's document id.
+  const wb = '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:xr="http://schemas.microsoft.com/office/spreadsheetml/2014/revision"><xr:revisionPtr revIDLastSave="0" documentId="13_ncr:1_{0A8B6F1C-6B1E-4E0B-9E7D-6B1E8D520C7A}"/><sheets/></workbook>';
+  const xlsx = EE.writeZip([
+    { name: '[Content_Types].xml', data: enc.encode(CT_WORD.replace(/wordprocessingml\.document/g, 'spreadsheetml.sheet').replace('/word/document.xml', '/xl/workbook.xml')) },
+    { name: 'xl/workbook.xml', data: enc.encode(wb) }
+  ]);
+  assert((await EE.scan(xlsx)).items.some((i) => i.tag === 'Document id'), 'the Excel document id is reported');
+  const r = await run(xlsx);
+  const out = zipText(r.stripped.bytes, 'xl/workbook.xml');
+  assert(r.verdict.level === 'clear' && !/revisionPtr|0A8B6F1C/.test(out) && out.includes('<sheets/>'), 'the Excel document id is removed: ' + r.verdict.level);
+}
+
+{ // PowerPoint: the change log names each editor.
+  const types = '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/><Override PartName="/ppt/changesInfos/changesInfo1.xml" ContentType="application/vnd.ms-powerpoint.changesinfo+xml"/><Override PartName="/ppt/revisionInfo.xml" ContentType="application/vnd.ms-powerpoint.revisioninfo+xml"/></Types>';
+  const rels = '<Relationships ' + PKG_RELS + '><Relationship Id="rId1" Type="' + REL_NS + '/slideMaster" Target="slideMasters/slideMaster1.xml"/><Relationship Id="rId8" Type="http://schemas.microsoft.com/office/2016/11/relationships/changesInfo" Target="changesInfos/changesInfo1.xml"/><Relationship Id="rId9" Type="http://schemas.microsoft.com/office/2015/10/relationships/revisionInfo" Target="revisionInfo.xml"/></Relationships>';
+  const changes = '<pc:chgInfo xmlns:pc="http://schemas.microsoft.com/office/powerpoint/2013/main/command"><pc:docChgLst><pc:chgData name="Jane Doe" userId="a1b2c3d4" providerId="LiveId" clId="{11111111-2222-3333-4444-555555555555}" v="16.0" dt="2026-03-04T10:11:12.123"/></pc:docChgLst></pc:chgInfo>';
+  const revision = '<p1510:revInfo xmlns:p1510="http://schemas.microsoft.com/office/powerpoint/2015/10/main"><p1510:revLst><p1510:client id="{11111111-2222-3333-4444-555555555555}" v="16.0" dt="2026-03-04T10:11:12.123"/></p1510:revLst></p1510:revInfo>';
+  const pptx = EE.writeZip([
+    { name: '[Content_Types].xml', data: enc.encode(types) },
+    { name: 'ppt/presentation.xml', data: enc.encode('<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>') },
+    { name: 'ppt/_rels/presentation.xml.rels', data: enc.encode(rels) },
+    { name: 'ppt/changesInfos/changesInfo1.xml', data: enc.encode(changes) },
+    { name: 'ppt/revisionInfo.xml', data: enc.encode(revision) }
+  ]);
+  const before = await EE.scan(pptx);
+  assert(before.items.some((i) => i.tag === 'author' && i.value === 'Jane Doe') && before.items.some((i) => i.tag === 'Change history'), 'the PowerPoint change log and its editor are reported');
+  const r = await run(pptx);
+  const names = zipNames(r.stripped.bytes);
+  assert(r.verdict.level === 'clear' && !names.some((n) => /changesInfo|revisionInfo/.test(n)), 'the PowerPoint change log is removed: ' + r.verdict.level);
+  assert(!/Jane Doe|11111111-2222|2026-03-04/.test(flat(r.stripped.bytes)), 'nothing from the change log is left in the package');
+  const outRels = zipText(r.stripped.bytes, 'ppt/_rels/presentation.xml.rels');
+  assert(!/changesInfo|revisionInfo/.test(outRels) && outRels.includes('slideMaster1.xml'), 'only the change log relationships are removed');
+  assert(!/changesInfo|revisionInfo/.test(zipText(r.stripped.bytes, '[Content_Types].xml')), 'the content types no longer list the change log');
+}
+
+{ // A rewritten package is compressed, and a marker inside a compressed part is still found.
+  const big = '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>' + '<w:p><w:r><w:t>Lorem ipsum dolor sit amet, consectetur adipiscing elit.</w:t></w:r></w:p>'.repeat(400) + '</w:body></w:document>';
+  const parts = [{ name: '[Content_Types].xml', data: enc.encode(CT_WORD) }, { name: 'word/document.xml', data: enc.encode(big) }];
+  const stored = EE.writeZip(parts);
+  const r = await run(stored);
+  assert(r.verdict.level === 'clear' && r.stripped.bytes.length < stored.length / 5, 'a stripped docx is written compressed: ' + r.stripped.bytes.length + ' of ' + stored.length);
+  assert(zipText(r.stripped.bytes, 'word/document.xml') === big, 'a compressed part unpacks to the same text');
+  const dir = mkdtempSync(join(tmpdir(), 'exif-exorcist-zip-'));
+  writeFileSync(join(dir, 'x.docx'), r.stripped.bytes);
+  execFileSync('unzip', ['-tq', join(dir, 'x.docx')], { stdio: 'ignore' });
+  rmSync(dir, { recursive: true, force: true });
+  const odt = (await EE.stripLossless(read('sample.odt'))).bytes;
+  assert(str(odt.subarray(30, 38)) === 'mimetype' && odt[8] === 0 && str(odt).includes('application/vnd.oasis.opendocument.text'), 'the OpenDocument mimetype entry stays first and stored');
+  const marked = EE.writeZip([parts[0], { name: 'word/document.xml', data: enc.encode(big.replace('Lorem', 'GPSLatitude')) }]);
+  const rm = await run(marked);
+  assert(!str(rm.stripped.bytes).includes('GPSLatitude') && rm.verdict.level === 'residual', 'a marker inside a compressed part still blocks a clear result: ' + rm.verdict.level);
+  const keep = globalThis.CompressionStream;
+  globalThis.CompressionStream = undefined;
+  const plain = await run(stored);
+  globalThis.CompressionStream = keep;
+  assert(plain.verdict.level === 'clear' && zipText(plain.stripped.bytes, 'word/document.xml') === big, 'without CompressionStream the package is still written, stored');
+}
+
+{ // PDF: text in the comment lines at the top of the file.
+  // The header lines come first, so every offset in the table is counted after them.
+  let text = '%PDF-1.7 for Jane Doe\n% Written by Jane Doe on WS-JANE-01\n';
+  const objs = [[1, '<< /Type /Catalog /Pages 3 0 R >>'], [2, '<< >>'], [3, '<< /Type /Pages /Kids [4 0 R] /Count 1 >>'], [4, '<< /Type /Page /Parent 3 0 R /MediaBox [0 0 100 100] /Resources << >> >>']];
+  const offs = {};
+  for (const [n, body] of objs) { offs[n] = text.length; text += n + ' 0 obj\n' + body + '\nendobj\n'; }
+  const xref = text.length;
+  text += 'xref\n0 5\n0000000000 65535 f \n';
+  for (let i = 1; i < 5; i++) text += String(offs[i]).padStart(10, '0') + ' 00000 n \n';
+  const shifted = bin(text + 'trailer\n<< /Size 5 /Root 1 0 R /Info 2 0 R >>\nstartxref\n' + xref + '\n%%EOF\n');
+  const before = await EE.scan(shifted);
+  assert(before.items.some((i) => i.tag === 'Header comment' && /Jane Doe/.test(i.value)), 'text in the PDF header comment is reported');
+  const r = await run(shifted);
+  assert(r.verdict.level === 'clear' && !holds(r.stripped.bytes, 'Jane Doe') && !holds(r.stripped.bytes, 'WS-JANE-01'), 'text in the PDF header comment is removed: ' + r.verdict.level);
+  assert(str(r.stripped.bytes.subarray(0, 9)) === '%PDF-1.7\n' && r.stripped.bytes[9] === 0x25 && r.stripped.bytes[10] > 127, 'the PDF keeps its version and a binary marker line');
+  assert(!(await EE.scan(read('sample.pdf'))).items.some((i) => i.tag === 'Header comment'), 'an ordinary PDF header is not reported');
+  const outPath = join(work, 'header-out.pdf');
+  writeFileSync(outPath, r.stripped.bytes);
+  execFileSync('qpdf', ['--check', outPath], { stdio: 'ignore' });
+}
+
+{ // TIFF: a directory cut off by the end of the file, and a comment inside JPEGTables.
+  const le16 = (n) => Uint8Array.of(n & 255, (n >> 8) & 255);
+  const ifd = (ents, next) => cat(le16(ents.length), ...ents.map(([t, ty, c, v]) => cat(le16(t), le16(ty), le32(c), le32(v))), le32(next));
+  const page = (next, at) => ifd([[256, 3, 1, 4], [257, 3, 1, 4], [258, 3, 1, 8], [259, 3, 1, 1], [262, 3, 1, 1], [273, 4, 1, at], [277, 3, 1, 1], [278, 3, 1, 4], [279, 4, 1, 16]], next);
+  const size = 2 + 9 * 12 + 4;
+  const pix = new Uint8Array(16).fill(7);
+  const two = cat(bin('II*\x00'), le32(8), page(8 + size + 16, 8 + size), pix, page(0, 8 + 2 * size + 16), pix);
+  const whole = await run(two);
+  assert(whole.verdict.level === 'clear', 'a two-page TIFF is rebuilt: ' + whole.verdict.level);
+  const cut = await EE.stripLossless(two.subarray(0, 8 + size + 16 + 40));
+  assert(!cut.ok && /page 2/.test(cut.reason), 'a TIFF whose second directory is cut off is refused, not returned with one page: ' + (cut.reason || 'ok'));
+
+  const note = bin('shot by Jane Doe');
+  const tables = cat(Uint8Array.of(0xff, 0xd8, 0xff, 0xfe, 0, note.length + 2), note, Uint8Array.of(0xff, 0xd9));
+  const ents = [[256, 3, 1, 4], [257, 3, 1, 4], [258, 3, 1, 8], [259, 3, 1, 7], [262, 3, 1, 1], [273, 4, 1, 0], [277, 3, 1, 1], [278, 3, 1, 4], [279, 4, 1, 4], [347, 7, tables.length, 0]];
+  const at = 8 + 2 + ents.length * 12 + 4;
+  ents[9][3] = at;
+  ents[5][3] = at + tables.length + (tables.length & 1);
+  const jt = cat(bin('II*\x00'), le32(8), ifd(ents, 0), tables, new Uint8Array(tables.length & 1), Uint8Array.of(0xff, 0xd8, 0xff, 0xd9));
+  assert((await EE.scan(jt)).items.some((i) => /JPEGTables/.test(i.source) && /Jane Doe/.test(i.value)), 'a comment inside TIFF JPEGTables is reported');
+  const rj = await run(jt);
+  assert(rj.verdict.level === 'clear' && !holds(rj.stripped.bytes, 'Jane Doe'), 'a comment inside TIFF JPEGTables is removed: ' + rj.verdict.level);
+}
+
+{ // An ID3 tag in front of something that is not MPEG audio.
+  const body = bin('TPE1\x00\x00\x00\x09\x00\x00\x00Jane Doe');
+  const tag = cat(bin('ID3'), Uint8Array.of(3, 0, 0, 0, 0, 0, body.length), body);
+  const vorbis = bin('ARTIST=Jane Doe');
+  const flac = cat(bin('fLaC'), Uint8Array.of(0x84, 0, 0, vorbis.length), vorbis, new Uint8Array(4096).map((_, i) => (i * 37) & 255));
+  const r = await run(cat(tag, flac));
+  assert(!r.stripped.ok && r.verdict.level === 'failed' && /not MPEG audio/.test(r.stripped.reason), 'an ID3 tag in front of FLAC is refused, not called clear: ' + r.verdict.level);
+  const frames = (await EE.stripLossless(read('sample.mp3'))).bytes;
+  const real = await run(cat(tag, new Uint8Array(300), frames));
+  assert(real.verdict.level === 'clear' && real.stripped.bytes.length === frames.length + 300, 'MPEG audio after a tag and some padding is still stripped: ' + real.verdict.level);
+}
+
+{ // Zip names that differ only in case would overwrite each other on unzip.
+  const rec = (name) => ({ originalName: name, outputBytes: Uint8Array.of(1, 2, 3), ok: true, format: 'jpeg', label: 'JPEG', support: 'full', method: 'lossless', verdict: { level: 'clear', title: 'No metadata detected', detail: 'x' }, beforeItems: [], afterItems: [] });
+  const pack = await EE.cleanPack([rec('Report.JPG'), rec('report.jpg')], { neutralNames: false });
+  const names = pack.files.map((f) => f.name.toLowerCase());
+  assert(names.length === 2 && names[0] !== names[1], 'clean pack names that differ only in case are kept apart: ' + names.join(', '));
 }
 
 { // The page is built from all three sources, not only the engine.

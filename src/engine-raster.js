@@ -473,6 +473,16 @@
           if (xmp) items.push.apply(items, parseXmp(xmp, source || 'TIFF XMP'));
           continue;
         }
+        if (tag === 347 && group !== 'GPS') {
+          /* JPEGTables: a JPEG stream of its own. Report what rides in it. */
+          var jt = readInlineOrPointed(bytes, hdr, base, type, cnt, e + 8);
+          try {
+            if (jt && jt[0] === 0xff && jt[1] === 0xd8) {
+              scanJpeg(jt).forEach(function (found) { found.source = 'TIFF JPEGTables → ' + found.source; items.push(found); });
+            }
+          } catch (err) { /* not a readable JPEG stream, so nothing to list */ }
+          continue;
+        }
         if (STRUCTURAL_TAGS[tag] && group !== 'GPS') continue;
         if (tag === 34665 || tag === 34853 || tag === 330) continue;
         var name = tagLabel(tag, group);
@@ -532,9 +542,11 @@
       /* Refuse rather than quietly hand back a document with pages missing. */
       if (pages.length >= MAX_PAGES) throw new Error('TIFF has more than ' + MAX_PAGES + ' pages.');
       seen[off] = 1;
-      if (off + 2 > bytes.length) break;
+      /* A directory that runs past the end of the file used to end the walk in
+         silence, and the pages after it were left out of the output. */
+      if (off + 2 > bytes.length) throw new Error('TIFF directory for page ' + (pages.length + 1) + ' starts past the end of the file.');
       var count = hdr.view.getUint16(off, hdr.le);
-      if (count > 4000 || off + 2 + count * 12 + 4 > bytes.length) break;
+      if (count > 4000 || off + 2 + count * 12 + 4 > bytes.length) throw new Error('TIFF directory for page ' + (pages.length + 1) + ' runs past the end of the file.');
       var entries = [];
       var compression = 1;
       for (var i = 0; i < count; i++) {
@@ -607,7 +619,11 @@
         if (!KEEP_TIFF[ent.tag]) continue;
         if (ent.tag === 273 || ent.tag === 324 || ent.tag === 279 || ent.tag === 325 || ent.tag === 513 || ent.tag === 514) continue;
         if (!ent.data) continue;
-        kept.push({ tag: ent.tag, type: ent.type, count: ent.count, data: ent.data });
+        var keptData = ent.data;
+        /* JPEGTables is a JPEG stream with tables only. It can still carry
+           comment and application segments, so it goes through the JPEG stripper. */
+        if (ent.tag === 347) keptData = stripJpegBlob(ent.data);
+        kept.push({ tag: ent.tag, type: ent.type, count: keptData.length === ent.data.length ? ent.count : keptData.length, data: keptData });
       }
       var role = (strips && strips.tag === 324) ? 324 : (strips ? strips.tag : 513);
       if (role === 273 || role === 324) {
