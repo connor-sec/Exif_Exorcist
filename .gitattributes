@@ -1,0 +1,3 @@
+# The page is built byte for byte from these files, so every checkout needs
+# the same line endings. Without this, a build on Windows differs from the release.
+* text=auto eol=lf
