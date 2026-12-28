@@ -8,6 +8,10 @@ Maintained by [@connor-sec](https://github.com/connor-sec).
 
 > **Download:** get `Exif-Exorcist-vX.Y.html` from the [latest release](https://github.com/connor-sec/Exif_Exorcist/releases/latest), where `X.Y` is the version number. It is one file, ready to open.
 
+For anyone about to share a photo or document who doesn't want its location, author or camera details going with it.
+
+<p align="center"><img src="assets/screenshot.png" alt="A photo's camera make and GPS position found, then the same photo scanned again after stripping with no metadata found" width="752"></p>
+
 ## Usage
 
 1. Open the downloaded file in any modern browser. There is no install and no server, and it works from a `file://` URL.
